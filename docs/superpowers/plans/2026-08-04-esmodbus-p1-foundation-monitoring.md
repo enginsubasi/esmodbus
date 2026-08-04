@@ -6377,6 +6377,13 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly Dictionary<TagKey, ObservableTag> rows = [];
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
 
+    /// <summary>
+    /// Captured on the UI thread at construction. Resolving Dispatcher.CurrentDispatcher
+    /// inside a worker-thread callback would return that worker's dispatcher, so the
+    /// marshal would silently do nothing and the UI update would throw.
+    /// </summary>
+    private readonly Dispatcher uiDispatcher = Dispatcher.CurrentDispatcher;
+
     [ObservableProperty]
     private string? selectedWorkspaceName;
 
@@ -6421,8 +6428,11 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (ChannelHandle handle in services.Engine.Channels)
         {
             ChannelNode node = Channels.First(c => c.Id == handle.Id);
+
+            // BeginInvoke, not Invoke: Invoke would block the polling thread until
+            // the UI thread drains its queue.
             handle.Worker.StateChanged += (_, e) =>
-                Dispatcher.CurrentDispatcher.Invoke(() => node.State = e.State);
+                uiDispatcher.BeginInvoke(() => node.State = e.State);
         }
     }
 
@@ -7106,25 +7116,30 @@ foreach (TagKey key in rows.Keys)
 OnPropertyChanged(nameof(Trend));
 ```
 
-And inside the existing `StateChanged` subscription loop, add the log write:
+And replace the existing `StateChanged` subscription body so it also logs. Keep using
+the captured `uiDispatcher` and `BeginInvoke` — `Dispatcher.CurrentDispatcher` resolved
+inside a worker-thread callback returns the *worker's* dispatcher, and `Invoke` would
+block the polling thread:
 
 ```csharp
 handle.Worker.StateChanged += (_, e) =>
-    Dispatcher.CurrentDispatcher.Invoke(() =>
-    {
-        node.State = e.State;
-        Log.Write(
-            e.State == ChannelState.Disconnected ? LogLevel.Error : LogLevel.Info,
-            handle.Id,
-            e.Reason ?? e.State.ToString());
-    });
+{
+    // Log from the worker thread: LogSink is thread-safe, and its Written
+    // handler does the marshalling once, in one place.
+    Log.Write(
+        e.State == ChannelState.Disconnected ? LogLevel.Error : LogLevel.Info,
+        handle.Id,
+        e.Reason ?? e.State.ToString());
+
+    uiDispatcher.BeginInvoke(() => node.State = e.State);
+};
 ```
 
 Finally, in the constructor, mirror the sink into the bound collection:
 
 ```csharp
 Log.Written += (_, entry) =>
-    Dispatcher.CurrentDispatcher.Invoke(() =>
+    uiDispatcher.BeginInvoke(() =>
     {
         LogEntries.Add(entry);
 
