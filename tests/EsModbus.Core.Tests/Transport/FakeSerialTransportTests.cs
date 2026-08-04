@@ -79,4 +79,22 @@ public class FakeSerialTransportTests
         transport.Close();
         Assert.False(transport.IsOpen);
     }
+
+    [Fact]
+    public void ReadThrowsIoExceptionWhenCalledWithoutOpen()
+    {
+        var transport = new FakeSerialTransport();
+
+        Assert.Throws<IOException>(
+            () => transport.Read(new byte[8], 0, 5, TimeSpan.FromMilliseconds(10)));
+    }
+
+    [Fact]
+    public void WriteThrowsIoExceptionWhenCalledWithoutOpen()
+    {
+        var transport = new FakeSerialTransport();
+
+        Assert.Throws<IOException>(
+            () => transport.Write(new byte[] { 0xAA }));
+    }
 }

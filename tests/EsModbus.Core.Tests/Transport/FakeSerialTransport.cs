@@ -50,10 +50,22 @@ public sealed class FakeSerialTransport : ISerialTransport
         currentOffset = 0;
     }
 
-    public void Write(byte[] data) => Written.Add(data);
+    public void Write(byte[] data)
+    {
+        if (!IsOpen)
+        {
+            throw new IOException("Port is not open.");
+        }
+
+        Written.Add(data);
+    }
 
     public int Read(byte[] buffer, int offset, int count, TimeSpan timeout)
     {
+        if (!IsOpen)
+        {
+            throw new IOException("Port is not open.");
+        }
         if (currentOffset >= current.Length)
         {
             if (script.Count == 0)
