@@ -45,14 +45,14 @@ public static class CsvProfileImporter
 {
     public static IReadOnlyList<string> ReadHeaders(TextReader reader)
     {
-        string? header = ReadNonBlankLine(reader);
+        (string? header, _) = ReadNonBlankLine(reader);
 
         return header is null ? [] : SplitLine(header, DetectDelimiter(header));
     }
 
     public static CsvImportResult Import(TextReader reader, CsvColumnMap map)
     {
-        string? headerLine = ReadNonBlankLine(reader);
+        (string? headerLine, int headerLineNumber) = ReadNonBlankLine(reader);
 
         if (headerLine is null)
         {
@@ -65,7 +65,11 @@ public static class CsvProfileImporter
 
         List<TagDefinition> tags = [];
         List<CsvImportRowError> errors = [];
-        int lineNumber = 1;
+
+        // The header may not be physical line 1 if the sheet starts with blank
+        // lines, and a technician diagnosing a bad row needs the number Excel
+        // would show, not a count of non-blank lines.
+        int lineNumber = headerLineNumber;
 
         while (reader.ReadLine() is { } line)
         {
@@ -77,6 +81,18 @@ public static class CsvProfileImporter
             }
 
             IReadOnlyList<string> fields = SplitLine(line, delimiter);
+
+            if (fields.Count != headers.Count)
+            {
+                // A mismatched field count means the row is corrupt (e.g. an
+                // unterminated quote swallowed a delimiter) rather than merely
+                // sparse. Reporting it beats silently defaulting the missing
+                // tail, which would produce a tag with the wrong data instead.
+                errors.Add(new CsvImportRowError(
+                    lineNumber,
+                    $"Row has {fields.Count} fields, header has {headers.Count}."));
+                continue;
+            }
 
             try
             {
@@ -261,22 +277,59 @@ public static class CsvProfileImporter
             ? value
             : throw new FormatException($"Column '{column}' value '{raw}' is not a valid {typeof(TEnum).Name}.");
 
-    private static string? ReadNonBlankLine(TextReader reader)
+    /// <summary>
+    /// Reads past any leading blank lines and returns the first non-blank one,
+    /// along with the 1-based physical line number it occupies. Callers use
+    /// that number to seed line counting so reported line numbers always match
+    /// what the technician sees in Excel, even when the sheet opens with
+    /// blank rows.
+    /// </summary>
+    private static (string? Line, int LineNumber) ReadNonBlankLine(TextReader reader)
     {
+        int lineNumber = 0;
+
         while (reader.ReadLine() is { } line)
         {
+            lineNumber++;
+
             if (!string.IsNullOrWhiteSpace(line))
             {
-                return line;
+                return (line, lineNumber);
             }
         }
 
-        return null;
+        return (null, lineNumber);
     }
 
-    /// <summary>Turkish-locale Excel exports are semicolon delimited.</summary>
-    private static char DetectDelimiter(string headerLine) =>
-        headerLine.Count(c => c == ';') > headerLine.Count(c => c == ',') ? ';' : ',';
+    /// <summary>
+    /// Turkish-locale Excel exports are semicolon delimited. Delimiter
+    /// candidates inside quoted fields don't count, or a quoted header cell
+    /// with commas in its text could outvote a real semicolon delimiter.
+    /// </summary>
+    private static char DetectDelimiter(string headerLine)
+    {
+        int commas = 0;
+        int semicolons = 0;
+        bool inQuotes = false;
+
+        foreach (char c in headerLine)
+        {
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+            }
+            else if (!inQuotes && c == ',')
+            {
+                commas++;
+            }
+            else if (!inQuotes && c == ';')
+            {
+                semicolons++;
+            }
+        }
+
+        return semicolons > commas ? ';' : ',';
+    }
 
     private static List<string> SplitLine(string line, char delimiter)
     {
@@ -307,8 +360,12 @@ public static class CsvProfileImporter
                     current.Append(c);
                 }
             }
-            else if (c == '"')
+            else if (c == '"' && current.Length == 0)
             {
+                // A quote only opens a quoted field at the field's start (matching
+                // Excel). A quote appearing after other characters have already
+                // accumulated — e.g. an inch mark in free text — is a literal
+                // character, not a delimiter escape.
                 inQuotes = true;
             }
             else if (c == delimiter)

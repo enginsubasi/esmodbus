@@ -145,4 +145,99 @@ public class CsvProfileImporterTests
         Assert.Equal(2, result.Tags.Count);
         Assert.Empty(result.Errors);
     }
+
+    [Fact]
+    public void AStrayQuoteMidFieldIsTreatedAsLiteralNotAsAnEscape()
+    {
+        // An inch mark in free text ("24 inches") must not be mistaken for the
+        // start of a quoted field. If it were, the delimiter after it would be
+        // swallowed and Desc/Unit would merge into one wrong value.
+        const string csv = """
+            Tag,Addr,Desc,Unit
+            voltage,10,Cable 24" length,V
+            """;
+
+        CsvImportResult result = Import(
+            csv,
+            new CsvColumnMap { Name = "Tag", Address = "Addr", Description = "Desc", Unit = "Unit" });
+
+        Assert.Empty(result.Errors);
+        TagDefinition tag = Assert.Single(result.Tags);
+        Assert.Equal("Cable 24\" length", tag.Description);
+        Assert.Equal("V", tag.Unit);
+    }
+
+    [Fact]
+    public void AnUnterminatedQuoteIsReportedInsteadOfMergingFields()
+    {
+        // The opening quote here is legitimate (it starts the Desc field), but
+        // it is never closed, so everything to the end of the line -- including
+        // the delimiter before "V" -- is swallowed into one field. The result
+        // has fewer fields than the header, and that mismatch must be reported
+        // rather than silently left with a missing Unit.
+        const string csv = """
+            Tag,Addr,Desc,Unit
+            voltage,10,"Phase A,V
+            """;
+
+        CsvImportResult result = Import(
+            csv,
+            new CsvColumnMap { Name = "Tag", Address = "Addr", Description = "Desc", Unit = "Unit" });
+
+        Assert.Empty(result.Tags);
+        CsvImportRowError error = Assert.Single(result.Errors);
+        Assert.Equal(2, error.LineNumber);
+        Assert.Contains("3 fields", error.Message);
+        Assert.Contains("4", error.Message);
+    }
+
+    [Fact]
+    public void DelimiterSniffingIgnoresCommasInsideQuotedHeaderCells()
+    {
+        // Two semicolons (real delimiters) versus two commas that only exist
+        // inside a quoted column name. Naive counting ties 2-2 and falls back
+        // to comma, which is wrong for this semicolon-delimited file.
+        const string csv = """
+            Tag;Addr;"Notes, Extra, Info"
+            voltage;10;something
+            """;
+
+        CsvImportResult result = Import(csv, new CsvColumnMap { Name = "Tag", Address = "Addr" });
+
+        Assert.Empty(result.Errors);
+        TagDefinition tag = Assert.Single(result.Tags);
+        Assert.Equal("voltage", tag.Name);
+        Assert.Equal(10, tag.Address);
+    }
+
+    [Fact]
+    public void LineNumbersAccountForBlankLinesBeforeTheHeader()
+    {
+        // Two blank lines, then the header on physical line 3, a good row on
+        // physical line 4, and the bad row on physical line 5. The reported
+        // error must point at line 5, the row Excel itself would show.
+        const string csv = "\n\nTag,Addr\ngood,10\nbad,notanumber\n";
+
+        CsvImportResult result = Import(csv, new CsvColumnMap { Name = "Tag", Address = "Addr" });
+
+        Assert.Single(result.Tags);
+        CsvImportRowError error = Assert.Single(result.Errors);
+        Assert.Equal(5, error.LineNumber);
+    }
+
+    [Fact]
+    public void ARowWithFewerFieldsThanTheHeaderIsReported()
+    {
+        const string csv = """
+            Tag,Addr,Desc
+            voltage,10
+            """;
+
+        CsvImportResult result = Import(csv, new CsvColumnMap { Name = "Tag", Address = "Addr" });
+
+        Assert.Empty(result.Tags);
+        CsvImportRowError error = Assert.Single(result.Errors);
+        Assert.Contains("2", error.Message);
+        Assert.Contains("3", error.Message);
+    }
 }
