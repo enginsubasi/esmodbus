@@ -4,6 +4,7 @@ namespace EsModbus.Core.Tests.Protocol;
 
 public class ModbusCrcTests
 {
+    // Known-good vectors. The expected value is the CRC as a ushort, NOT the
     // on-wire byte pair: RTU transmits the low byte first, so wire "84 0A" is
     // the value 0x0A84. Getting this backwards is the classic Modbus CRC bug.
     [Theory]
@@ -41,9 +42,14 @@ public class ModbusCrcTests
         Assert.False(ModbusCrc.IsValid(frame));
     }
 
-    [Fact]
-    public void IsValidRejectsAFrameTooShortToHoldACrc()
+    [Theory]
+    [InlineData(0)]  // would throw on frame[^2] without guard
+    [InlineData(1)]  // would throw on frame[^2] without guard
+    [InlineData(2)]  // would throw on frame[^1] without guard
+    [InlineData(3)]  // minimum valid length, but will fail CRC check
+    public void IsValidRejectsFramesTooShortToHoldACrc(int length)
     {
-        Assert.False(ModbusCrc.IsValid(new byte[] { 0x01, 0x03, 0x00 }));
+        byte[] frame = new byte[length];
+        Assert.False(ModbusCrc.IsValid(frame));
     }
 }
