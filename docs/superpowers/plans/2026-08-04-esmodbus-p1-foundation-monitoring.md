@@ -178,11 +178,13 @@ namespace EsModbus.Core.Tests.Protocol;
 
 public class ModbusCrcTests
 {
-    // Known-good vectors. Slave 1, read holding registers, address 0, quantity 1.
+    // Known-good vectors. The expected value is the CRC as a ushort, NOT the
+    // on-wire byte pair: RTU transmits the low byte first, so wire "84 0A" is
+    // the value 0x0A84. Getting this backwards is the classic Modbus CRC bug.
     [Theory]
-    [InlineData(new byte[] { 0x01, 0x03, 0x00, 0x00, 0x00, 0x01 }, (ushort)0x0A84)]
-    [InlineData(new byte[] { 0x01, 0x03, 0x00, 0x00, 0x00, 0x02 }, (ushort)0xC40B)]
-    [InlineData(new byte[] { 0x11, 0x03, 0x00, 0x6B, 0x00, 0x03 }, (ushort)0x7687)]
+    [InlineData(new byte[] { 0x01, 0x03, 0x00, 0x00, 0x00, 0x01 }, (ushort)0x0A84)] // wire 84 0A
+    [InlineData(new byte[] { 0x01, 0x03, 0x00, 0x00, 0x00, 0x02 }, (ushort)0x0BC4)] // wire C4 0B
+    [InlineData(new byte[] { 0x11, 0x03, 0x00, 0x6B, 0x00, 0x03 }, (ushort)0x8776)] // wire 76 87
     public void ComputeMatchesKnownVectors(byte[] payload, ushort expected)
     {
         Assert.Equal(expected, ModbusCrc.Compute(payload));
@@ -335,7 +337,9 @@ public class RtuFramerTests
     {
         byte[] frame = RtuFramer.BuildReadRequest(0x11, FunctionCode.ReadHoldingRegisters, 0x006B, 0x0003);
 
-        Assert.Equal(new byte[] { 0x11, 0x03, 0x00, 0x6B, 0x00, 0x03, 0x87, 0x76 }, frame);
+        // The canonical Modbus spec example. CRC value 0x8776, transmitted low
+        // byte first, so the frame ends 0x76 0x87.
+        Assert.Equal(new byte[] { 0x11, 0x03, 0x00, 0x6B, 0x00, 0x03, 0x76, 0x87 }, frame);
     }
 
     [Fact]
