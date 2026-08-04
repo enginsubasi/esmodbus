@@ -82,12 +82,26 @@ public static class CsvProfileImporter
 
             IReadOnlyList<string> fields = SplitLine(line, delimiter);
 
-            if (fields.Count != headers.Count)
+            if (fields.Count > headers.Count)
             {
-                // A mismatched field count means the row is corrupt (e.g. an
-                // unterminated quote swallowed a delimiter) rather than merely
-                // sparse. Reporting it beats silently defaulting the missing
-                // tail, which would produce a tag with the wrong data instead.
+                // A row cannot legitimately carry more columns than the header
+                // declares. The usual cause is an unescaped delimiter inside a
+                // value, which silently shifts every later column, so reject
+                // rather than import misaligned data.
+                errors.Add(new CsvImportRowError(
+                    lineNumber,
+                    $"Row has {fields.Count} fields, header has {headers.Count}."));
+                continue;
+            }
+
+            if (index.Values.Any(position => position >= fields.Count))
+            {
+                // A row with fewer fields than the header is fine when the
+                // missing trailing columns are ones nothing maps to -- ragged
+                // trailing columns are a routine Excel export artifact. But if
+                // a *mapped* column's value fell off the end (e.g. an
+                // unterminated quote swallowed the rest of the row), that is
+                // real corruption and must be reported, not silently defaulted.
                 errors.Add(new CsvImportRowError(
                     lineNumber,
                     $"Row has {fields.Count} fields, header has {headers.Count}."));
@@ -312,11 +326,23 @@ public static class CsvProfileImporter
         int semicolons = 0;
         bool inQuotes = false;
 
-        foreach (char c in headerLine)
+        for (int i = 0; i < headerLine.Length; i++)
         {
+            char c = headerLine[i];
+
             if (c == '"')
             {
-                inQuotes = !inQuotes;
+                if (inQuotes && i + 1 < headerLine.Length && headerLine[i + 1] == '"')
+                {
+                    // A doubled quote inside a quoted region is one escaped
+                    // literal quote character, not a close-then-reopen —
+                    // mirrors SplitLine's own doubled-quote handling.
+                    i++;
+                }
+                else
+                {
+                    inQuotes = !inQuotes;
+                }
             }
             else if (!inQuotes && c == ',')
             {

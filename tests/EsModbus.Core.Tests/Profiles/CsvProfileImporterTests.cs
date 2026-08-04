@@ -228,16 +228,61 @@ public class CsvProfileImporterTests
     [Fact]
     public void ARowWithFewerFieldsThanTheHeaderIsReported()
     {
+        // Desc must be mapped for this to be an error: the field-count guard
+        // now only fires when a *mapped* column falls off the end of a short
+        // row. An unmapped trailing column would be tolerated (see
+        // RaggedTrailingColumnsThatArentMappedAreTolerated below), so this
+        // test maps Desc to make the missing value one that actually matters.
         const string csv = """
             Tag,Addr,Desc
             voltage,10
+            """;
+
+        CsvImportResult result = Import(
+            csv,
+            new CsvColumnMap { Name = "Tag", Address = "Addr", Description = "Desc" });
+
+        Assert.Empty(result.Tags);
+        CsvImportRowError error = Assert.Single(result.Errors);
+        Assert.Contains("2", error.Message);
+        Assert.Contains("3", error.Message);
+    }
+
+    [Fact]
+    public void RaggedTrailingColumnsThatArentMappedAreTolerated()
+    {
+        // A trailing column consistently omitted from every row is a routine
+        // Excel export artifact, not corruption. As long as no mapped column
+        // falls off the end, every row should still import.
+        const string csv = """
+            Tag,Addr,Extra
+            voltage,10
+            current,11
+            power,12
+            """;
+
+        CsvImportResult result = Import(csv, new CsvColumnMap { Name = "Tag", Address = "Addr" });
+
+        Assert.Equal(3, result.Tags.Count);
+        Assert.Empty(result.Errors);
+    }
+
+    [Fact]
+    public void ARowWithMoreFieldsThanTheHeaderIsReported()
+    {
+        // A row cannot legitimately carry more columns than the header
+        // declares; this is always corruption (e.g. an unescaped delimiter
+        // inside a value shifting every later column), regardless of mapping.
+        const string csv = """
+            Tag,Addr
+            voltage,10,extra
             """;
 
         CsvImportResult result = Import(csv, new CsvColumnMap { Name = "Tag", Address = "Addr" });
 
         Assert.Empty(result.Tags);
         CsvImportRowError error = Assert.Single(result.Errors);
-        Assert.Contains("2", error.Message);
         Assert.Contains("3", error.Message);
+        Assert.Contains("2", error.Message);
     }
 }
