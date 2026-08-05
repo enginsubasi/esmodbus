@@ -40,17 +40,26 @@ public sealed class SerialPortTransport(SerialSettings settings) : ISerialTransp
 
     public void Write(byte[] data)
     {
-        if (port is not { IsOpen: true })
+        // Snapshot into a local so a concurrent Close() (which nulls the field)
+        // cannot leave a null reference between this check and the call below.
+        // The worst a race against the snapshot can now do is hand us an
+        // already-disposed SerialPort, which throws ObjectDisposedException
+        // rather than NullReferenceException.
+        SerialPort? current = port;
+
+        if (current is not { IsOpen: true })
         {
             throw new IOException($"Port {settings.PortName} is not open.");
         }
 
-        port.Write(data, 0, data.Length);
+        current.Write(data, 0, data.Length);
     }
 
     public int Read(byte[] buffer, int offset, int count, TimeSpan timeout)
     {
-        if (port is not { IsOpen: true })
+        SerialPort? current = port;
+
+        if (current is not { IsOpen: true })
         {
             throw new IOException($"Port {settings.PortName} is not open.");
         }
@@ -67,11 +76,11 @@ public sealed class SerialPortTransport(SerialSettings settings) : ISerialTransp
                 break;
             }
 
-            port.ReadTimeout = Math.Max(1, (int)remaining.TotalMilliseconds);
+            current.ReadTimeout = Math.Max(1, (int)remaining.TotalMilliseconds);
 
             try
             {
-                int read = port.Read(buffer, offset + total, count - total);
+                int read = current.Read(buffer, offset + total, count - total);
 
                 if (read <= 0)
                 {

@@ -83,15 +83,42 @@ public sealed class ChannelWorker : IDisposable
 
         thread = new Thread(() =>
         {
-            while (!token.IsCancellationRequested)
+            try
             {
-                if (!RunOnce())
+                while (!token.IsCancellationRequested)
                 {
-                    TimeSpan wait = scheduler.TimeUntilNextDue();
-                    sleep(wait == Timeout.InfiniteTimeSpan || wait > MinReconnectDelay
-                        ? MinReconnectDelay
-                        : wait);
+                    bool didWork;
+
+                    try
+                    {
+                        didWork = RunOnce();
+                    }
+                    catch (Exception exception)
+                    {
+                        // Nothing may escape this thread: an unhandled exception here
+                        // terminates the whole process, not just this channel. Faults
+                        // become observable state instead, exactly like a lost port,
+                        // including the reconnect back-off so a persistent fault does
+                        // not spin the loop hot.
+                        HandlePortLoss(exception);
+                        didWork = false;
+                    }
+
+                    if (!didWork)
+                    {
+                        TimeSpan wait = scheduler.TimeUntilNextDue();
+                        sleep(wait == Timeout.InfiniteTimeSpan || wait > MinReconnectDelay
+                            ? MinReconnectDelay
+                            : wait);
+                    }
                 }
+            }
+            finally
+            {
+                // Whoever is still running owns the port. The worker closes its own
+                // transport as its loop exits so a stopping thread that gave up on
+                // Join never disposes a transport this thread might still be using.
+                CloseTransport();
             }
         })
         {
@@ -105,12 +132,24 @@ public sealed class ChannelWorker : IDisposable
     public void Stop()
     {
         cancellation?.Cancel();
-        thread?.Join(TimeSpan.FromSeconds(2));
+
+        bool joined = thread is null || thread.Join(TimeSpan.FromSeconds(2));
+
         thread = null;
         cancellation?.Dispose();
         cancellation = null;
 
-        CloseTransport();
+        if (joined)
+        {
+            // The worker thread has exited (or never existed) and is no longer
+            // touching the transport, so it is safe to close it from here.
+            CloseTransport();
+        }
+
+        // If the join timed out, the worker thread is still running and still owns
+        // the transport; it will close it itself in its own `finally` as its loop
+        // exits. Closing it here too would race whatever transaction is in flight.
+
         SetState(ChannelState.Stopped, "Stopped by request.");
     }
 
@@ -151,8 +190,11 @@ public sealed class ChannelWorker : IDisposable
 
     public void Dispose()
     {
+        // Stop() already owns whether it is safe to close the transport here (it
+        // is not, if the worker thread is still running past the join timeout).
+        // Disposing it unconditionally here would reopen exactly the disposal
+        // race Stop() exists to avoid.
         Stop();
-        transport?.Dispose();
     }
 
     private void BuildSchedule(IReadOnlyDictionary<string, DeviceProfile> profiles)
@@ -298,8 +340,11 @@ public sealed class ChannelWorker : IDisposable
             {
                 stats.RecordFramingError(request.SlaveId);
             }
-            catch (IOException exception)
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException)
             {
+                // ObjectDisposedException means a concurrent Stop()/Close() disposed
+                // the transport out from under an in-flight transaction. That is a
+                // lost port exactly like an IOException, not a bug to crash on.
                 HandlePortLoss(exception);
                 return TransactionOutcome.PortLost;
             }
