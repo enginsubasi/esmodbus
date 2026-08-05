@@ -75,7 +75,7 @@ public sealed class PollScheduler(IClock clock, TimeSpan maxBackoff)
             if (entries.TryGetValue(key, out Entry? entry))
             {
                 entry.BackoffMultiplier = 1;
-                entry.NextDue = clock.UtcNow + entry.Interval;
+                entry.NextDue = clock.UtcNow + EffectiveInterval(entry);
             }
         }
     }
@@ -89,7 +89,13 @@ public sealed class PollScheduler(IClock clock, TimeSpan maxBackoff)
                 return;
             }
 
-            entry.BackoffMultiplier *= 2;
+            // Only double if we haven't reached the cap yet
+            TimeSpan currentEffective = EffectiveInterval(entry);
+            if (currentEffective < maxBackoff)
+            {
+                entry.BackoffMultiplier *= 2;
+            }
+
             entry.NextDue = clock.UtcNow + EffectiveInterval(entry);
         }
     }
@@ -113,6 +119,8 @@ public sealed class PollScheduler(IClock clock, TimeSpan maxBackoff)
     private TimeSpan EffectiveInterval(Entry entry)
     {
         TimeSpan scaled = entry.Interval * entry.BackoffMultiplier;
-        return scaled > maxBackoff ? maxBackoff : scaled;
+        // Cap at maxBackoff and defend against negative/zero from overflow
+        TimeSpan clamped = scaled > maxBackoff ? maxBackoff : scaled;
+        return clamped > TimeSpan.Zero ? clamped : TimeSpan.Zero;
     }
 }

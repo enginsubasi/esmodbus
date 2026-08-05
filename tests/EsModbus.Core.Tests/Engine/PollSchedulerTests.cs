@@ -169,4 +169,25 @@ public class PollSchedulerTests
         Assert.Empty(scheduler.Keys);
         Assert.Empty(scheduler.TakeDue());
     }
+
+    [Fact]
+    public void ManyFailuresDoNotCauseOverflowBehindTheCap()
+    {
+        (PollScheduler scheduler, FakeClock clock) = Create();
+        scheduler.Register("a", TimeSpan.FromSeconds(1));
+        scheduler.TakeDue();
+
+        // 40 failures far exceeds the ~31 needed to overflow int on doubling
+        for (int i = 0; i < 40; i++)
+        {
+            scheduler.ReportFailure("a");
+        }
+
+        // Key should still respect maxBackoff, not wrap around
+        clock.Advance(TimeSpan.FromSeconds(59));
+        Assert.Empty(scheduler.TakeDue());
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(["a"], scheduler.TakeDue());
+    }
 }
