@@ -107,6 +107,13 @@ public sealed class EngineHost : IDisposable
         DateTimeOffset now = clock.UtcNow;
         Cache.MarkStaleOlderThan(options.StaleAfter, now);
 
+        // Must run unconditionally, above the pending-batch gate below, not
+        // inside it: TrendBuffer.Trim otherwise only ever runs from Add, so a
+        // tag that stops updating (and therefore never again has anything
+        // pending to flush) would keep every sample past the configured trend
+        // window in memory indefinitely.
+        Trend.Prune(now);
+
         TagKey[] batch;
 
         lock (gate)
