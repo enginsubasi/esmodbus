@@ -185,6 +185,49 @@ public sealed class WorkspaceStoreTests : IDisposable
     }
 
     [Fact]
+    public void IntervalForMatchesAnOverrideCaseInsensitively()
+    {
+        // Poll-group names are one of the three kinds of name the domain-wide
+        // OrdinalIgnoreCase rule covers (see CLAUDE.md): an override keyed "Fast"
+        // must still apply to a group actually named "fast".
+        var device = new DeviceInstance
+        {
+            Id = "d",
+            DisplayName = "D",
+            ProfileId = "p",
+            SlaveId = 1,
+            PollIntervalOverridesMs = { ["Fast"] = 250 },
+        };
+
+        Assert.Equal(250, device.IntervalMsFor(new PollGroupDefinition { Name = "fast", IntervalMs = 1000 }));
+    }
+
+    [Fact]
+    public void PollIntervalOverrideCaseInsensitivitySurvivesARoundTripThroughJson()
+    {
+        // System.Text.Json's default behaviour for a settable collection property
+        // is to construct a brand-new instance (using the declared type's default,
+        // ordinal constructor) during deserialization and discard whatever the
+        // property initializer assigned - silently reverting PollIntervalOverridesMs
+        // to ordinal comparison on every workspace loaded from disk, the primary
+        // path, unless JsonObjectCreationHandling.Populate forces the deserializer
+        // to populate the initializer's own instance in place instead. This proves
+        // the comparer itself, not just the values, survives the round trip.
+        var store = new WorkspaceStore(directory);
+        Workspace workspace = SampleWorkspace();
+        workspace.Channels[0].Devices[0].PollIntervalOverridesMs = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Fast"] = 250,
+        };
+        store.Save(workspace);
+
+        Workspace loaded = store.Load("site-a");
+        DeviceInstance device = loaded.Channels[0].Devices[0];
+
+        Assert.Equal(250, device.IntervalMsFor(new PollGroupDefinition { Name = "FAST", IntervalMs = 1000 }));
+    }
+
+    [Fact]
     public void InterFrameDelayFallsBackToTheBaudRateDerivedValue()
     {
         var channel = new ChannelConfig

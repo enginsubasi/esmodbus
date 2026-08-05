@@ -159,4 +159,19 @@ public class PollGroupBuilderTests
         Assert.Throws<InvalidOperationException>(
             () => PollGroupBuilder.Build(Device(), Profile(4, wide), "default"));
     }
+
+    [Fact]
+    public void GroupMatchingIsCaseInsensitiveBecauseNameEqualityIsCaseInsensitiveThroughoutTheDomain()
+    {
+        // A tag naming its group "Default" must be found by a caller asking for
+        // "default" - and vice versa. Before this was fixed, the ordinal `==` here
+        // returned zero requests for any case-variant pair: the tag's cache entry
+        // then defaulted to Bad forever, with no exception and no log line to say
+        // why.
+        DeviceProfile profile = Profile(125, Tag("a", 0, group: "Default"));
+
+        PollRequest request = Assert.Single(PollGroupBuilder.Build(Device(), profile, "default"));
+
+        Assert.Equal("a", Assert.Single(request.Tags).Tag.Name);
+    }
 }

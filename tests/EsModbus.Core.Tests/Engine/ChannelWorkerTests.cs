@@ -926,4 +926,169 @@ public class ChannelWorkerTests
         harness.Clock.Advance(TimeSpan.FromMilliseconds(1));
         Assert.Throws<InvalidOperationException>(() => worker.RunOnce());
     }
+
+    // --- Fix round 4: case-variant poll group names must not double-register ---
+    //
+    // PollGroupBuilder now matches tag.PollGroup to a poll group name
+    // case-insensitively (poll-group names are one of the three kinds of name the
+    // domain-wide OrdinalIgnoreCase rule covers - see CLAUDE.md). Made alone, that
+    // fix is incomplete and actively harmful: two PollGroupDefinitions differing
+    // only by case ("Fast" and "fast") would each independently ask
+    // PollGroupBuilder for their tags and each get back the SAME merged request
+    // set, so BuildSchedule's loop would register it twice under two
+    // ordinal-distinct keys - doubling every transaction on a half-duplex bus.
+    // The schedule key's poll-group-name segment is normalized (ToUpperInvariant)
+    // alongside the PollGroupBuilder fix so both loop iterations land on the same
+    // entry instead.
+
+    [Fact]
+    public void CaseVariantPollGroupNamesDoNotDoubleRegisterOrPollTwice()
+    {
+        DeviceProfile profile = new()
+        {
+            Id = "p",
+            Name = "P",
+            PollGroups =
+            [
+                new PollGroupDefinition { Name = "Fast", IntervalMs = 1000 },
+                new PollGroupDefinition { Name = "fast", IntervalMs = 1000 },
+            ],
+            Tags =
+            [
+                new TagDefinition
+                {
+                    Name = "voltage",
+                    Address = 0,
+                    DataType = ModbusDataType.UInt16,
+                    FunctionCode = FunctionCode.ReadHoldingRegisters,
+                    Scale = 0.1,
+                    PollGroup = "Fast",
+                },
+            ],
+        };
+
+        var harness = new Harness();
+        Dictionary<string, DeviceProfile> profiles = new() { ["p"] = profile };
+        using ChannelWorker worker = harness.Create(Config(), profiles);
+
+        worker.RunOnce(); // connects
+        harness.Transports[0].EnqueueResponse(GoodResponse());
+
+        worker.RunOnce();
+
+        // A case-variant pair of poll group names describing the same tags must
+        // collapse into ONE schedule entry, not two: before the schedule-key
+        // normalization, this wrote the request to the wire twice for one due
+        // tick.
+        Assert.Single(harness.Transports[0].Written);
+    }
+
+    [Fact]
+    public void DevicesWithCaseVariantIdsOnTheSameChannelAreNotMergedTogether()
+    {
+        // Device ids are deliberately NOT one of the three name kinds the
+        // case-insensitive rule covers - only profile ids, tag names and
+        // poll-group names are (see CLAUDE.md). The composite schedule key
+        // "{device.Id}|{pollGroup.Name}" must therefore fold case only in its
+        // poll-group-name half: folding the whole key case-insensitively (the
+        // more obvious-looking fix) would silently merge two genuinely different
+        // devices whose ids differ only by case into one ScheduledGroup, dropping
+        // one device's tags from the schedule with no error whatsoever.
+        ChannelConfig config = Config();
+        config.Devices.Clear();
+        config.Devices.Add(new DeviceInstance
+        {
+            Id = "Meter1",
+            DisplayName = "Meter One",
+            ProfileId = "p",
+            SlaveId = 1,
+        });
+        config.Devices.Add(new DeviceInstance
+        {
+            Id = "meter1",
+            DisplayName = "Meter One, Lowercase Id",
+            ProfileId = "p",
+            SlaveId = 2,
+        });
+
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create(config);
+
+        Assert.Contains(new TagKey("Meter1", "voltage"), worker.TagKeys);
+        Assert.Contains(new TagKey("meter1", "voltage"), worker.TagKeys);
+    }
+
+    // --- Fix round 5: inter-frame silence must follow every transaction outcome ---
+    //
+    // sleep(interFrameDelay) used to be the last statement of Execute, reached
+    // only on success. A CRC error, a framing error, or an exception response all
+    // used to skip it and go straight into the next attempt or the next request
+    // with zero gap after the corrupted frame's last byte - degrading an already
+    // marginal bus further, exactly backwards from what the retry exists to
+    // achieve. Execute now runs the sleep in a finally, so it fires on every
+    // outcome.
+
+    [Fact]
+    public void InterFrameDelayIsAppliedAfterACrcErrorNotJustAfterSuccess()
+    {
+        var harness = new Harness();
+        List<TimeSpan> sleeps = [];
+
+        using ChannelWorker worker = new(
+            Config(retryCount: 2),
+            new Dictionary<string, DeviceProfile> { ["p"] = Profile() },
+            () =>
+            {
+                var transport = new FakeSerialTransport();
+                harness.Transports.Add(transport);
+                return transport;
+            },
+            harness.Cache,
+            harness.Stats,
+            harness.Clock,
+            sleep: sleeps.Add);
+
+        worker.RunOnce(); // connects
+        byte[] corrupt = GoodResponse();
+        corrupt[^1] ^= 0xFF;
+        harness.Transports[0].EnqueueResponse(corrupt);
+        harness.Transports[0].EnqueueResponse(GoodResponse());
+
+        worker.RunOnce();
+
+        // One sleep for the failed (CRC) attempt, one for the retry that
+        // succeeded - the gap must follow every transaction outcome, not just a
+        // successful one.
+        Assert.Equal(2, sleeps.Count);
+    }
+
+    [Fact]
+    public void InterFrameDelayIsAppliedAfterAnExceptionResponseWhichIsNeverRetried()
+    {
+        var harness = new Harness();
+        List<TimeSpan> sleeps = [];
+
+        using ChannelWorker worker = new(
+            Config(retryCount: 3),
+            new Dictionary<string, DeviceProfile> { ["p"] = Profile() },
+            () =>
+            {
+                var transport = new FakeSerialTransport();
+                harness.Transports.Add(transport);
+                return transport;
+            },
+            harness.Cache,
+            harness.Stats,
+            harness.Clock,
+            sleep: sleeps.Add);
+
+        worker.RunOnce(); // connects
+        harness.Transports[0].EnqueueResponse(ModbusCrc.Append([0x01, 0x83, 0x02]));
+
+        worker.RunOnce();
+
+        // Not retried - an exception response is the slave rejecting the request
+        // itself - so exactly one attempt, and the gap must still follow it.
+        Assert.Single(sleeps);
+    }
 }

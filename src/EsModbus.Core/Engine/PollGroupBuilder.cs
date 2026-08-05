@@ -18,8 +18,12 @@ public static class PollGroupBuilder
     {
         List<PollRequest> requests = [];
 
+        // OrdinalIgnoreCase: poll-group names follow the domain-wide name-equality
+        // rule (see CLAUDE.md) - a tag naming group "Default" must match a group
+        // actually named "default", or it silently gets zero requests and its
+        // cache entry defaults to Bad forever with no exception and no log line.
         IEnumerable<IGrouping<FunctionCode, TagDefinition>> byFunction = profile.Tags
-            .Where(tag => tag.PollGroup == pollGroupName)
+            .Where(tag => string.Equals(tag.PollGroup, pollGroupName, StringComparison.OrdinalIgnoreCase))
             .GroupBy(tag => tag.FunctionCode);
 
         foreach (IGrouping<FunctionCode, TagDefinition> group in byFunction)

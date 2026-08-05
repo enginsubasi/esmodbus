@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using EsModbus.Core.Profiles;
 using EsModbus.Core.Transport;
 
@@ -18,9 +19,21 @@ public sealed class DeviceInstance
 
     /// <summary>
     /// Per-poll-group interval overrides. The same device type is polled at
-    /// different rates at different sites.
+    /// different rates at different sites. OrdinalIgnoreCase, matching the
+    /// domain-wide poll-group-name equality rule: an override keyed "Fast" must
+    /// still apply to a group actually named "fast".
+    ///
+    /// <see cref="JsonObjectCreationHandling.Populate"/> is required, not just the
+    /// comparer on the initializer: System.Text.Json's default behaviour for a
+    /// settable collection property is to construct a brand-new instance (with the
+    /// type's default, ordinal comparer) during deserialization and discard
+    /// whatever the initializer assigned, silently reverting this to ordinal on
+    /// every workspace loaded from disk - the primary path - without this
+    /// attribute forcing it to populate the initializer's instance in place instead.
     /// </summary>
-    public Dictionary<string, int> PollIntervalOverridesMs { get; set; } = [];
+    [JsonObjectCreationHandling(JsonObjectCreationHandling.Populate)]
+    public Dictionary<string, int> PollIntervalOverridesMs { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
 
     public int IntervalMsFor(PollGroupDefinition group) =>
         PollIntervalOverridesMs.TryGetValue(group.Name, out int interval)

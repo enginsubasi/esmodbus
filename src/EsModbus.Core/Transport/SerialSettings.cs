@@ -21,6 +21,17 @@ public sealed class SerialSettings
     /// </summary>
     public TimeSpan InterFrameDelay()
     {
+        // A non-positive BaudRate (an empty free-text grid cell defaults an int to
+        // 0) would otherwise divide by zero below, producing
+        // TimeSpan.FromMilliseconds(double.PositiveInfinity), which throws
+        // OverflowException with no mention of what was actually wrong. Failing
+        // here instead gives a message that names the field and the bad value.
+        if (BaudRate <= 0)
+        {
+            throw new InvalidOperationException(
+                $"BaudRate must be positive to compute the inter-frame delay; was {BaudRate}.");
+        }
+
         if (BaudRate > 19200)
         {
             return TimeSpan.FromMilliseconds(1.75);

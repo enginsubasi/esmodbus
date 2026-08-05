@@ -83,4 +83,27 @@ public class SerialSettingsTests
         Assert.True(delayTwo > delayOne,
             $"Delay with two stop bits ({delayTwo}) should be longer than one ({delayOne})");
     }
+
+    [Fact]
+    public void InterFrameDelayThrowsAClearErrorForAZeroBaudRateInsteadOfDividingByZero()
+    {
+        // An empty free-text grid cell in the workspace editor defaults BaudRate's
+        // int to 0. Unguarded, 3.5 * bitsPerCharacter * 1000.0 / 0 is
+        // double.PositiveInfinity, and TimeSpan.FromMilliseconds(Infinity) throws
+        // OverflowException with no mention of BaudRate at all - a confusing crash
+        // to trace back to a blank grid cell. This must fail loudly and clearly
+        // instead, so AppServices.OpenWorkspace's try/catch can report the actual
+        // cause.
+        var settings = new SerialSettings { BaudRate = 0 };
+
+        Assert.Throws<InvalidOperationException>(() => settings.InterFrameDelay());
+    }
+
+    [Fact]
+    public void InterFrameDelayThrowsAClearErrorForANegativeBaudRate()
+    {
+        var settings = new SerialSettings { BaudRate = -9600 };
+
+        Assert.Throws<InvalidOperationException>(() => settings.InterFrameDelay());
+    }
 }

@@ -35,12 +35,15 @@ public sealed class ChannelWorker : IDisposable
     private readonly TimeSpan interFrameDelay;
     private readonly TimeSpan responseTimeout;
 
+    private readonly object stateGate = new();
+
     private ISerialTransport? transport;
     private ModbusRtuClient? client;
     private CancellationTokenSource? cancellation;
     private Thread? thread;
     private TimeSpan reconnectDelay = MinReconnectDelay;
     private DateTimeOffset nextConnectAttempt = DateTimeOffset.MinValue;
+    private ChannelState state = ChannelState.Stopped;
 
     public ChannelWorker(
         ChannelConfig config,
@@ -65,7 +68,24 @@ public sealed class ChannelWorker : IDisposable
         BuildSchedule(profiles);
     }
 
-    public ChannelState State { get; private set; } = ChannelState.Stopped;
+    /// <summary>
+    /// Read by the caller's thread (<see cref="Stop"/>) and written by the worker
+    /// thread (<see cref="TryConnect"/>, <see cref="PollGroup"/>,
+    /// <see cref="HandlePortLoss"/>), so both sides go through <see cref="stateGate"/>
+    /// - the same guarded-field pattern as <c>TagCache</c> and <c>LogSink</c>.
+    /// Against a non-responding slave, one poll group's retries alone can run past
+    /// <see cref="Stop"/>'s join timeout, so this is a routine race, not a rare one.
+    /// </summary>
+    public ChannelState State
+    {
+        get
+        {
+            lock (stateGate)
+            {
+                return state;
+            }
+        }
+    }
 
     public event EventHandler<ChannelStateChangedEventArgs>? StateChanged;
 
@@ -273,7 +293,22 @@ public sealed class ChannelWorker : IDisposable
                         .Select(entry => new TagKey(device.Id, entry.Tag.Name)),
                 ];
 
-                string key = $"{device.Id}|{pollGroup.Name}";
+                // The poll-group-name half of this key must fold case (see
+                // PollGroupBuilder): two PollGroupDefinitions differing only by
+                // case - "Fast" and "fast" - describe tags PollGroupBuilder now
+                // merges into an identical request set for either name, so both
+                // loop iterations must land on the SAME schedule entry or the
+                // group gets registered and polled twice, doubling traffic on a
+                // half-duplex bus. Normalizing just this segment (rather than
+                // making the dictionary itself OrdinalIgnoreCase) keeps device.Id
+                // equality ordinal, matching every other place device ids are
+                // compared - device ids are not one of the three name kinds
+                // (profile id, tag name, poll-group name) the domain-wide
+                // case-insensitive rule covers, and a case-insensitive dictionary
+                // here would silently merge two distinct devices whose ids differ
+                // only by case into one ScheduledGroup, silently dropping one
+                // device's tags from the schedule entirely.
+                string key = $"{device.Id}|{pollGroup.Name.ToUpperInvariant()}";
                 groups[key] = new ScheduledGroup(device, requests, keys);
                 tagKeys.AddRange(keys);
 
@@ -348,7 +383,13 @@ public sealed class ChannelWorker : IDisposable
             // normal case and only fires on genuine recovery.
             if (State == ChannelState.Disconnected)
             {
-                SetState(ChannelState.Connected, null);
+                // Every other SetState call reachable from this thread is wrapped in
+                // SafelyHandleFault; this was the one that was not. A throwing
+                // StateChanged subscriber escaping here would land in RunOnce's
+                // catch after scheduler.ReportSuccess already ran for this tick,
+                // firing ReportFailure for the same success and then flipping back
+                // to Disconnected right after a genuine recovery.
+                SafelyHandleFault(() => SetState(ChannelState.Connected, null));
             }
         }
         else
@@ -409,42 +450,54 @@ public sealed class ChannelWorker : IDisposable
 
     private void Execute(PollRequest request, string deviceId)
     {
-        ModbusRtuClient active = client
-            ?? throw new IOException("Channel has no open client.");
-
-        DateTimeOffset now = clock.UtcNow;
-        List<KeyValuePair<TagKey, TagSample>> updates = [];
-
-        if (request.FunctionCode.IsBitFunction())
+        try
         {
-            bool[] bits = active.ReadBits(
-                request.SlaveId, request.FunctionCode, request.StartAddress, request.Quantity);
+            ModbusRtuClient active = client
+                ?? throw new IOException("Channel has no open client.");
 
-            foreach (PollRequestTag entry in request.Tags)
+            DateTimeOffset now = clock.UtcNow;
+            List<KeyValuePair<TagKey, TagSample>> updates = [];
+
+            if (request.FunctionCode.IsBitFunction())
             {
-                updates.Add(new(
-                    new TagKey(deviceId, entry.Tag.Name),
-                    TagValueDecoder.DecodeBit(entry.Tag, bits, entry.RegisterOffset, now)));
+                bool[] bits = active.ReadBits(
+                    request.SlaveId, request.FunctionCode, request.StartAddress, request.Quantity);
+
+                foreach (PollRequestTag entry in request.Tags)
+                {
+                    updates.Add(new(
+                        new TagKey(deviceId, entry.Tag.Name),
+                        TagValueDecoder.DecodeBit(entry.Tag, bits, entry.RegisterOffset, now)));
+                }
             }
+            else
+            {
+                ushort[] registers = active.ReadRegisters(
+                    request.SlaveId, request.FunctionCode, request.StartAddress, request.Quantity);
+
+                foreach (PollRequestTag entry in request.Tags)
+                {
+                    updates.Add(new(
+                        new TagKey(deviceId, entry.Tag.Name),
+                        TagValueDecoder.DecodeRegisters(entry.Tag, registers, entry.RegisterOffset, now)));
+                }
+            }
+
+            cache.UpdateMany(updates);
         }
-        else
+        finally
         {
-            ushort[] registers = active.ReadRegisters(
-                request.SlaveId, request.FunctionCode, request.StartAddress, request.Quantity);
-
-            foreach (PollRequestTag entry in request.Tags)
-            {
-                updates.Add(new(
-                    new TagKey(deviceId, entry.Tag.Name),
-                    TagValueDecoder.DecodeRegisters(entry.Tag, registers, entry.RegisterOffset, now)));
-            }
+            // RTU requires 3.5 character times of silence between frames. This must
+            // run after every transaction outcome, not just success: a CRC error,
+            // a framing error and an exception response all reach here via this
+            // finally on their way back out to ExecuteWithRetries, and skipping the
+            // gap on exactly those paths means the next attempt - a retry, or the
+            // next request in the group - transmits with zero silence after a
+            // corrupted frame's last byte, degrading an already-marginal bus
+            // further. (A timeout already leaves the bus silent for the whole
+            // timeout, so the extra gap in that one case is harmless, not required.)
+            sleep(interFrameDelay);
         }
-
-        cache.UpdateMany(updates);
-
-        // RTU requires 3.5 character times of silence between frames. Skipping this
-        // produces intermittent, unreproducible corruption on busy buses.
-        sleep(interFrameDelay);
     }
 
     private void HandlePortLoss(Exception exception)
@@ -470,15 +523,23 @@ public sealed class ChannelWorker : IDisposable
         client = null;
     }
 
-    private void SetState(ChannelState state, string? reason)
+    private void SetState(ChannelState newState, string? reason)
     {
-        if (State == state)
+        lock (stateGate)
         {
-            return;
+            if (state == newState)
+            {
+                return;
+            }
+
+            state = newState;
         }
 
-        State = state;
-        StateChanged?.Invoke(this, new ChannelStateChangedEventArgs(state, reason));
+        // Raised outside the lock: StateChanged runs arbitrary caller code (the
+        // UI's marshalling, logging, ...), and invoking that while still holding
+        // stateGate would risk a deadlock against anything that reads State from
+        // inside its own handler.
+        StateChanged?.Invoke(this, new ChannelStateChangedEventArgs(newState, reason));
     }
 
     /// <summary>

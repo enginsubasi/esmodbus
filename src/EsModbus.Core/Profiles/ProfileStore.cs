@@ -6,8 +6,14 @@ public sealed class ProfileStore(string profilesDirectory)
 {
     private readonly List<StoreLoadException> errors = [];
 
-    /// <summary>Failures from the most recent <see cref="LoadAll"/>.</summary>
-    public IReadOnlyList<StoreLoadException> LastErrors => errors;
+    /// <summary>
+    /// Failures from the most recent <see cref="LoadAll"/>. A snapshot, not the
+    /// live backing list: a caller that reads this after a later <see cref="LoadAll"/>
+    /// call (e.g. a second, unrelated load elsewhere in the same operation) would
+    /// otherwise see that later call's errors instead of the ones it actually asked
+    /// about, since <see cref="LoadAll"/> clears and repopulates the same list.
+    /// </summary>
+    public IReadOnlyList<StoreLoadException> LastErrors => [.. errors];
 
     public IReadOnlyList<DeviceProfile> LoadAll()
     {

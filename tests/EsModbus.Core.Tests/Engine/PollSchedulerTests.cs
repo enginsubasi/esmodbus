@@ -229,15 +229,19 @@ public class PollSchedulerTests
     [Fact]
     public void BoundaryIntervalRatioBacksOffToMaxBackoff()
     {
-        // 1-tick interval with 1 day cap (the boundary validation permits)
-        // This is the most extreme ratio validation allows: 86.4 trillion doublings needed to reach cap
+        // 1-tick interval with 1 day cap (the boundary validation permits).
+        // This is the most extreme ratio validation allows: 1 day is 864 billion
+        // ticks (8.64e11, not 86.4 trillion - a tick count is not a doubling
+        // count), so doubling a 1-tick interval needs ceil(log2(8.64e11)) ~= 40
+        // doublings to reach the cap.
         var clock = new FakeClock(DateTimeOffset.UnixEpoch);
         var scheduler = new PollScheduler(clock, TimeSpan.FromDays(1));
         scheduler.Register("a", TimeSpan.FromTicks(1));
         scheduler.TakeDue();
 
-        // Enough failures to stabilize the multiplier at maxBackoff
-        // At 1 tick per interval, about 51 doublings reaches 1-day cap and stays there
+        // Enough failures to stabilize the multiplier at maxBackoff.
+        // At 1 tick per interval, about 40 doublings reaches the 1-day cap and
+        // stays there; 60 failures is comfortably past that.
         for (int i = 0; i < 60; i++)
         {
             scheduler.ReportFailure("a");
