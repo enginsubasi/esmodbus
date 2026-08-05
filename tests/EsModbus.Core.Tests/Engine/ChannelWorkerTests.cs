@@ -559,4 +559,217 @@ public class ChannelWorkerTests
 
         Assert.Equal(ChannelState.Disconnected, worker.State);
     }
+
+    // --- Fix round 2: Stop()'s thread field was cleared even on a timed-out join ---
+    //
+    // Review found that Stop() computed `joined` correctly but then nulled
+    // `thread` (and disposed `cancellation`) unconditionally on the very next
+    // line, regardless of whether the join actually succeeded. A second Stop()
+    // call (or the Dispose() that routes through it) would then see `thread is
+    // null` and wrongly conclude the worker had exited, proceeding to
+    // CloseTransport() while the worker thread might still be running and still
+    // using that transport - reopening the exact unsynchronized concurrent
+    // disposal fix round 1 exists to close. The fix: only clear `thread` and
+    // `cancellation` inside the `if (joined)` branch, so a timed-out join leaves
+    // them in place for a later Stop() to re-join and re-evaluate.
+    //
+    // Two smaller items from the same review, addressed here too: the catch in
+    // Start()'s loop now only routes IOException/ObjectDisposedException through
+    // HandlePortLoss (which tears down the transport); any other exception sets
+    // Disconnected without disposing an otherwise-healthy port. And every call
+    // that can run StateChanged subscriber code from a fault-handling path
+    // (Start()'s loop, and Stop()'s own transition to Stopped) is now wrapped so
+    // a throwing subscriber cannot escape and crash the caller or the
+    // background thread.
+
+    private sealed class DisposeCountingTransport(FakeSerialTransport inner) : ISerialTransport
+    {
+        public int DisposeCount { get; private set; }
+
+        public bool IsOpen => inner.IsOpen;
+
+        public void Open() => inner.Open();
+
+        public void Close() => inner.Close();
+
+        public void DiscardBuffers() => inner.DiscardBuffers();
+
+        public void Write(byte[] data) => inner.Write(data);
+
+        public int Read(byte[] buffer, int offset, int count, TimeSpan timeout) =>
+            inner.Read(buffer, offset, count, timeout);
+
+        public void Dispose()
+        {
+            DisposeCount++;
+            inner.Dispose();
+        }
+    }
+
+    [Fact]
+    public void StartThenStopThenStopAgainIsSafeAndDisposesTheTransportExactlyOnce()
+    {
+        // Real threading, but no wall-clock wait: a ManualResetEventSlim signalled
+        // from the StateChanged handler tells the test the background thread has
+        // actually connected, rather than the test guessing at how long that
+        // takes. Calling Stop() immediately after Start() with no such signal was
+        // tried first and is genuinely racy - if the OS has not yet scheduled the
+        // new thread to run its first loop iteration before Stop() requests
+        // cancellation, the loop can observe cancellation before ever calling
+        // RunOnce() once, and the transport is never created. That flake was
+        // caught by an actual failing run during development (see fix report),
+        // not by inspection.
+        var harness = new Harness();
+        DisposeCountingTransport? transport = null;
+        using ManualResetEventSlim connected = new(initialState: false);
+
+        using ChannelWorker worker = new(
+            Config(),
+            new Dictionary<string, DeviceProfile> { ["p"] = Profile() },
+            () =>
+            {
+                transport = new DisposeCountingTransport(new FakeSerialTransport());
+                return transport;
+            },
+            harness.Cache,
+            harness.Stats,
+            harness.Clock,
+            sleep: _ => { });
+
+        worker.StateChanged += (_, e) =>
+        {
+            if (e.State == ChannelState.Connected)
+            {
+                connected.Set();
+            }
+        };
+
+        worker.Start();
+        bool signaled = connected.Wait(TimeSpan.FromSeconds(2));
+
+        Exception? thrown = Record.Exception(() =>
+        {
+            worker.Stop();
+            worker.Stop();
+        });
+
+        Assert.True(signaled, "The worker thread never reached Connected.");
+        Assert.Null(thrown);
+        Assert.Equal(ChannelState.Stopped, worker.State);
+        Assert.NotNull(transport);
+        Assert.Equal(1, transport!.DisposeCount);
+    }
+
+    [Fact]
+    public void AFaultyStateChangedSubscriberDoesNotCrashTheWorkerThreadOrStop()
+    {
+        // Same determinism concern as above: without waiting for a signal that
+        // the background thread actually reached a StateChanged invocation,
+        // calling Stop() right after Start() can race ahead of the thread ever
+        // running RunOnce() once, making the assertions below vacuous (or
+        // outright wrong) depending on OS scheduling luck.
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create(Config());
+        int invocations = 0;
+        using ManualResetEventSlim firstInvocation = new(initialState: false);
+
+        worker.StateChanged += (_, _) =>
+        {
+            Interlocked.Increment(ref invocations);
+            firstInvocation.Set();
+            throw new InvalidOperationException("Subscriber bug.");
+        };
+
+        worker.Start();
+        bool signaled = firstInvocation.Wait(TimeSpan.FromSeconds(2));
+
+        Exception? thrown = Record.Exception(() => worker.Stop());
+
+        Assert.True(signaled, "The worker thread never reached a StateChanged invocation.");
+        Assert.Null(thrown);
+        // At least the Stopped->Connecting transition (signalled above), and the
+        // fallback catch's own Connecting->Disconnected transition once the
+        // subscriber's first throw escapes TryConnect's unwrapped
+        // SetState(Connecting, ...) call - both guaranteed to have completed by
+        // the time Stop()'s Join returns, since Join waits for the thread's
+        // current iteration to actually finish, not just for the signal above.
+        Assert.True(invocations >= 2, $"Expected at least 2 invocations, got {invocations}.");
+        Assert.Equal(ChannelState.Stopped, worker.State);
+    }
+
+    private sealed class ThrowsOnReadTransport : ISerialTransport
+    {
+        public bool IsOpen { get; private set; }
+
+        public int DisposeCount { get; private set; }
+
+        public void Open() => IsOpen = true;
+
+        public void Close() => IsOpen = false;
+
+        public void DiscardBuffers()
+        {
+        }
+
+        public void Write(byte[] data)
+        {
+        }
+
+        public int Read(byte[] buffer, int offset, int count, TimeSpan timeout) =>
+            throw new InvalidOperationException("Simulated non-transport bug (e.g. a decode fault).");
+
+        public void Dispose()
+        {
+            DisposeCount++;
+            IsOpen = false;
+        }
+    }
+
+    [Fact]
+    public void ANonTransportFaultSetsDisconnectedWithoutDisposingAHealthyPort()
+    {
+        var harness = new Harness();
+        ThrowsOnReadTransport? transport = null;
+        using ManualResetEventSlim disconnected = new(initialState: false);
+
+        // Snapshotting these on the worker thread itself, at the exact moment of
+        // the Disconnected transition and before signalling the test thread,
+        // avoids reading the transport's state from a different thread while the
+        // worker might still be spinning: ManualResetEventSlim.Set()/Wait() gives
+        // a happens-before guarantee for what was written beforehand, the same
+        // kind of guarantee Thread.Join already relies on elsewhere in this file.
+        bool disposedBeforeStop = true;
+        bool openBeforeStop = false;
+
+        using ChannelWorker worker = new(
+            Config(),
+            new Dictionary<string, DeviceProfile> { ["p"] = Profile() },
+            () =>
+            {
+                transport = new ThrowsOnReadTransport();
+                return transport;
+            },
+            harness.Cache,
+            harness.Stats,
+            harness.Clock,
+            sleep: _ => { });
+
+        worker.StateChanged += (_, e) =>
+        {
+            if (e.State == ChannelState.Disconnected)
+            {
+                disposedBeforeStop = transport!.DisposeCount > 0;
+                openBeforeStop = transport.IsOpen;
+                disconnected.Set();
+            }
+        };
+
+        worker.Start();
+        bool signaled = disconnected.Wait(TimeSpan.FromSeconds(2));
+        worker.Stop();
+
+        Assert.True(signaled, "Never reached Disconnected after the fault.");
+        Assert.False(disposedBeforeStop, "A non-transport fault must not dispose an otherwise-healthy port.");
+        Assert.True(openBeforeStop, "The port must remain open until Stop() closes it normally.");
+    }
 }

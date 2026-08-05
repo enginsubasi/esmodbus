@@ -93,14 +93,25 @@ public sealed class ChannelWorker : IDisposable
                     {
                         didWork = RunOnce();
                     }
-                    catch (Exception exception)
+                    catch (Exception exception) when (exception is IOException or ObjectDisposedException)
                     {
-                        // Nothing may escape this thread: an unhandled exception here
-                        // terminates the whole process, not just this channel. Faults
-                        // become observable state instead, exactly like a lost port,
+                        // A genuinely lost or concurrently-disposed port. Nothing may
+                        // escape this thread: an unhandled exception here terminates
+                        // the whole process, not just this channel. Faults become
+                        // observable state instead, exactly like any other lost port,
                         // including the reconnect back-off so a persistent fault does
                         // not spin the loop hot.
-                        HandlePortLoss(exception);
+                        SafelyHandleFault(() => HandlePortLoss(exception));
+                        didWork = false;
+                    }
+                    catch (Exception exception)
+                    {
+                        // An unexpected, non-transport fault (a decode bug, say). The
+                        // port itself may still be healthy, so this does not tear it
+                        // down or force a reconnect cycle on the rest of the channel -
+                        // it only makes the fault observable. Nothing may escape this
+                        // thread regardless of cause.
+                        SafelyHandleFault(() => SetState(ChannelState.Disconnected, exception.Message));
                         didWork = false;
                     }
 
@@ -135,22 +146,28 @@ public sealed class ChannelWorker : IDisposable
 
         bool joined = thread is null || thread.Join(TimeSpan.FromSeconds(2));
 
-        thread = null;
-        cancellation?.Dispose();
-        cancellation = null;
-
         if (joined)
         {
-            // The worker thread has exited (or never existed) and is no longer
-            // touching the transport, so it is safe to close it from here.
+            // The worker thread has genuinely exited (or never existed) and is no
+            // longer touching the transport, so it is safe to tear everything down
+            // from here.
+            thread = null;
+            cancellation?.Dispose();
+            cancellation = null;
             CloseTransport();
         }
 
-        // If the join timed out, the worker thread is still running and still owns
-        // the transport; it will close it itself in its own `finally` as its loop
-        // exits. Closing it here too would race whatever transaction is in flight.
+        // If the join timed out, `thread` and `cancellation` are deliberately left
+        // in place rather than cleared: cancellation is already requested, so a
+        // later Stop() call re-joins and re-evaluates instead of wrongly assuming
+        // the thread already exited just because the field was nulled. Clearing
+        // them here unconditionally previously let a second Stop() (or the
+        // Dispose() that calls into this) believe it was safe to close the
+        // transport while the worker thread was still running and still using it
+        // - exactly the disposal race this method exists to prevent. The worker
+        // thread closes its own transport in its own `finally` as its loop exits.
 
-        SetState(ChannelState.Stopped, "Stopped by request.");
+        SafelyHandleFault(() => SetState(ChannelState.Stopped, "Stopped by request."));
     }
 
     /// <summary>
@@ -425,5 +442,24 @@ public sealed class ChannelWorker : IDisposable
 
         State = state;
         StateChanged?.Invoke(this, new ChannelStateChangedEventArgs(state, reason));
+    }
+
+    /// <summary>
+    /// Runs a fault-handling step (a state transition, closing the transport, ...)
+    /// and swallows anything it throws. <see cref="StateChanged"/> subscribers run
+    /// arbitrary caller code; a bug in one must not propagate out of a fault handler
+    /// and crash the caller of <see cref="Stop"/>, or, worse, terminate the whole
+    /// process from inside <see cref="Start"/>'s background thread. There is nowhere
+    /// lower to report it to in Phase 1, so it is dropped here.
+    /// </summary>
+    private static void SafelyHandleFault(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch
+        {
+        }
     }
 }
