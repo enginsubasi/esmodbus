@@ -1,0 +1,200 @@
+using System.Collections.ObjectModel;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using EsModbus.Core.Profiles;
+using EsModbus.Core.Values;
+
+namespace EsModbus.App.ViewModels;
+
+public sealed partial class ProfileEditorViewModel : ObservableObject
+{
+    private readonly ProfileStore store;
+
+    [ObservableProperty]
+    private DeviceProfile? selectedProfile;
+
+    [ObservableProperty]
+    private TagDefinition? selectedTag;
+
+    [ObservableProperty]
+    private string? statusMessage;
+
+    public ProfileEditorViewModel(ProfileStore store)
+    {
+        this.store = store;
+        Reload();
+    }
+
+    public ObservableCollection<DeviceProfile> Profiles { get; } = [];
+
+    public ObservableCollection<TagDefinition> Tags { get; } = [];
+
+    public ObservableCollection<PollGroupDefinition> PollGroups { get; } = [];
+
+    partial void OnSelectedProfileChanged(DeviceProfile? value)
+    {
+        Tags.Clear();
+        PollGroups.Clear();
+
+        if (value is null)
+        {
+            return;
+        }
+
+        foreach (TagDefinition tag in value.Tags)
+        {
+            Tags.Add(tag);
+        }
+
+        foreach (PollGroupDefinition group in value.PollGroups)
+        {
+            PollGroups.Add(group);
+        }
+    }
+
+    [RelayCommand]
+    public void NewProfile()
+    {
+        var profile = new DeviceProfile
+        {
+            Id = $"profile-{Guid.NewGuid().ToString("N")[..6]}",
+            Name = "New profile",
+            PollGroups = [new PollGroupDefinition { Name = "default", IntervalMs = 1000 }],
+        };
+
+        Profiles.Add(profile);
+        SelectedProfile = profile;
+    }
+
+    [RelayCommand]
+    public void AddTag()
+    {
+        if (SelectedProfile is null)
+        {
+            return;
+        }
+
+        Tags.Add(new TagDefinition
+        {
+            Name = $"tag{Tags.Count + 1}",
+            PollGroup = PollGroups.FirstOrDefault()?.Name ?? "default",
+        });
+    }
+
+    [RelayCommand]
+    public void RemoveTag()
+    {
+        if (SelectedTag is not null)
+        {
+            Tags.Remove(SelectedTag);
+        }
+    }
+
+    [RelayCommand]
+    public void AddPollGroup() =>
+        PollGroups.Add(new PollGroupDefinition
+        {
+            Name = $"group{PollGroups.Count + 1}",
+            IntervalMs = 1000,
+        });
+
+    [RelayCommand]
+    public void Save()
+    {
+        if (SelectedProfile is not DeviceProfile profile)
+        {
+            return;
+        }
+
+        profile.Tags = [.. Tags];
+        profile.PollGroups = [.. PollGroups];
+
+        if (Validate(profile) is string problem)
+        {
+            StatusMessage = problem;
+            return;
+        }
+
+        store.Save(profile);
+        StatusMessage = $"Saved '{profile.Id}'.";
+    }
+
+    [RelayCommand]
+    public void Delete()
+    {
+        if (SelectedProfile is not DeviceProfile profile)
+        {
+            return;
+        }
+
+        store.Delete(profile.Id);
+        Profiles.Remove(profile);
+        SelectedProfile = null;
+        StatusMessage = $"Deleted '{profile.Id}'.";
+    }
+
+    private void Reload()
+    {
+        Profiles.Clear();
+
+        foreach (DeviceProfile profile in store.LoadAll())
+        {
+            Profiles.Add(profile);
+        }
+
+        foreach (Core.Storage.StoreLoadException error in store.LastErrors)
+        {
+            StatusMessage = $"Could not load {error.Path}.";
+        }
+    }
+
+    /// <summary>Returns a message when the profile is invalid, null when it is fit to save.</summary>
+    private static string? Validate(DeviceProfile profile)
+    {
+        if (string.IsNullOrWhiteSpace(profile.Id) || string.IsNullOrWhiteSpace(profile.Name))
+        {
+            return "Id and Name are required.";
+        }
+
+        string? duplicate = profile.Tags
+            .GroupBy(tag => tag.Name, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Count() > 1)?.Key;
+
+        if (duplicate is not null)
+        {
+            return $"Tag name '{duplicate}' is used more than once.";
+        }
+
+        HashSet<string> groups = [.. profile.PollGroups.Select(group => group.Name)];
+
+        foreach (TagDefinition tag in profile.Tags)
+        {
+            if (!groups.Contains(tag.PollGroup))
+            {
+                return $"Tag '{tag.Name}' names poll group '{tag.PollGroup}', which does not exist.";
+            }
+
+            // The same rule PollGroupBuilder enforces on the bus, caught where it is fixable.
+            int width = TagLayout.RegisterCount(tag);
+
+            if (width > profile.MaxRegistersPerRequest)
+            {
+                return $"Tag '{tag.Name}' spans {width} registers, " +
+                    $"more than the request limit of {profile.MaxRegistersPerRequest}.";
+            }
+
+            // TagValueDecoder applies BitIndex after decoding, so on a Float32 it would select
+            // a bit from the decoded value (e.g. (long)50.0) rather than from the IEEE-754 bit
+            // pattern, and a String tag has no single numeric value to select a bit from.
+            // BitIndex only makes sense for packed status words in integer types.
+            if (tag.BitIndex is not null
+                && tag.DataType is ModbusDataType.Float32 or ModbusDataType.String)
+            {
+                return $"Tag '{tag.Name}' sets Bit on a {tag.DataType} value; " +
+                    "clear Bit or change the type to an integer type.";
+            }
+        }
+
+        return null;
+    }
+}

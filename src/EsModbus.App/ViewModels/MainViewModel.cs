@@ -170,6 +170,10 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
+    public void OpenProfileEditor() =>
+        new Views.ProfileEditorWindow { Owner = System.Windows.Application.Current.MainWindow }.ShowDialog();
+
+    [RelayCommand]
     public void ExportWideCsv()
     {
         if (services.Engine is null || services.CurrentWorkspace is null)
