@@ -1,0 +1,80 @@
+<Window x:Class="EsModbus.App.Views.ProfileEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Device profiles" Height="640" Width="1100">
+    <DockPanel>
+        <ToolBar DockPanel.Dock="Top">
+            <Button Content="New profile" Command="{Binding NewProfileCommand}" />
+            <Button Content="Save" Command="{Binding SaveCommand}" />
+            <Button Content="Delete" Command="{Binding DeleteCommand}" />
+            <Separator />
+            <Button Content="Add tag" Command="{Binding AddTagCommand}" />
+            <Button Content="Remove tag" Command="{Binding RemoveTagCommand}" />
+            <Button Content="Add poll group" Command="{Binding AddPollGroupCommand}" />
+            <Separator />
+            <Button Content="Import CSV…" Command="{Binding ImportCsvCommand}" />
+        </ToolBar>
+
+        <StatusBar DockPanel.Dock="Bottom">
+            <TextBlock Text="{Binding StatusMessage}" />
+        </StatusBar>
+
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="220" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <ListBox Grid.Column="0"
+                     ItemsSource="{Binding Profiles}"
+                     SelectedItem="{Binding SelectedProfile}"
+                     DisplayMemberPath="Name" />
+
+            <DockPanel Grid.Column="1" DataContext="{Binding}">
+                <StackPanel DockPanel.Dock="Top" Margin="6"
+                            DataContext="{Binding SelectedProfile}">
+                    <TextBox Text="{Binding Id, UpdateSourceTrigger=PropertyChanged}" Margin="0,2" />
+                    <TextBox Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Margin="0,2" />
+                    <TextBox Text="{Binding Vendor, UpdateSourceTrigger=PropertyChanged}" Margin="0,2" />
+                    <TextBox Text="{Binding MaxRegistersPerRequest, UpdateSourceTrigger=PropertyChanged}"
+                             Margin="0,2" />
+                </StackPanel>
+
+                <DataGrid DockPanel.Dock="Bottom" Height="120"
+                          ItemsSource="{Binding PollGroups}" AutoGenerateColumns="False">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Poll group" Binding="{Binding Name}" Width="200" />
+                        <DataGridTextColumn Header="Interval (ms)" Binding="{Binding IntervalMs}" Width="120" />
+                    </DataGrid.Columns>
+                </DataGrid>
+
+                <DataGrid ItemsSource="{Binding Tags}"
+                          SelectedItem="{Binding SelectedTag}"
+                          AutoGenerateColumns="False">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="150" />
+                        <DataGridTextColumn Header="Unit" Binding="{Binding Unit}" Width="60" />
+                        <DataGridComboBoxColumn Header="Function"
+                            SelectedItemBinding="{Binding FunctionCode}"
+                            ItemsSource="{Binding Source={StaticResource FunctionCodes}}" Width="160" />
+                        <DataGridTextColumn Header="Address" Binding="{Binding Address}" Width="70" />
+                        <DataGridComboBoxColumn Header="Type"
+                            SelectedItemBinding="{Binding DataType}"
+                            ItemsSource="{Binding Source={StaticResource DataTypes}}" Width="90" />
+                        <DataGridComboBoxColumn Header="Word order"
+                            SelectedItemBinding="{Binding WordOrder}"
+                            ItemsSource="{Binding Source={StaticResource WordOrders}}" Width="110" />
+                        <DataGridTextColumn Header="Bit" Binding="{Binding BitIndex}" Width="50" />
+                        <DataGridTextColumn Header="String length" Binding="{Binding StringLength}" Width="90" />
+                        <DataGridTextColumn Header="Scale" Binding="{Binding Scale}" Width="70" />
+                        <DataGridTextColumn Header="Offset" Binding="{Binding Offset}" Width="70" />
+                        <DataGridComboBoxColumn Header="Access"
+                            SelectedItemBinding="{Binding Access}"
+                            ItemsSource="{Binding Source={StaticResource AccessModes}}" Width="90" />
+                        <DataGridTextColumn Header="Poll group" Binding="{Binding PollGroup}" Width="100" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
+        </Grid>
+    </DockPanel>
+</Window>

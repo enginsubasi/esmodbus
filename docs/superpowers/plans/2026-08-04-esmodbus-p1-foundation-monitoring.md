@@ -91,7 +91,6 @@ rm src/EsModbus.Core/Class1.cs
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 </Project>
 ```
@@ -178,11 +177,13 @@ namespace EsModbus.Core.Tests.Protocol;
 
 public class ModbusCrcTests
 {
-    // Known-good vectors. Slave 1, read holding registers, address 0, quantity 1.
+    // Known-good vectors. The expected value is the CRC as a ushort, NOT the
+    // on-wire byte pair: RTU transmits the low byte first, so wire "84 0A" is
+    // the value 0x0A84. Getting this backwards is the classic Modbus CRC bug.
     [Theory]
-    [InlineData(new byte[] { 0x01, 0x03, 0x00, 0x00, 0x00, 0x01 }, (ushort)0x0A84)]
-    [InlineData(new byte[] { 0x01, 0x03, 0x00, 0x00, 0x00, 0x02 }, (ushort)0xC40B)]
-    [InlineData(new byte[] { 0x11, 0x03, 0x00, 0x6B, 0x00, 0x03 }, (ushort)0x7687)]
+    [InlineData(new byte[] { 0x01, 0x03, 0x00, 0x00, 0x00, 0x01 }, (ushort)0x0A84)] // wire 84 0A
+    [InlineData(new byte[] { 0x01, 0x03, 0x00, 0x00, 0x00, 0x02 }, (ushort)0x0BC4)] // wire C4 0B
+    [InlineData(new byte[] { 0x11, 0x03, 0x00, 0x6B, 0x00, 0x03 }, (ushort)0x8776)] // wire 76 87
     public void ComputeMatchesKnownVectors(byte[] payload, ushort expected)
     {
         Assert.Equal(expected, ModbusCrc.Compute(payload));
@@ -335,7 +336,9 @@ public class RtuFramerTests
     {
         byte[] frame = RtuFramer.BuildReadRequest(0x11, FunctionCode.ReadHoldingRegisters, 0x006B, 0x0003);
 
-        Assert.Equal(new byte[] { 0x11, 0x03, 0x00, 0x6B, 0x00, 0x03, 0x87, 0x76 }, frame);
+        // The canonical Modbus spec example. CRC value 0x8776, transmitted low
+        // byte first, so the frame ends 0x76 0x87.
+        Assert.Equal(new byte[] { 0x11, 0x03, 0x00, 0x6B, 0x00, 0x03, 0x76, 0x87 }, frame);
     }
 
     [Fact]
@@ -3468,7 +3471,7 @@ namespace EsModbus.Core.Engine;
 /// </summary>
 public sealed class TagCache
 {
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Dictionary<TagKey, TagSample> samples = [];
 
     public event EventHandler<TagChangedEventArgs>? Changed;
@@ -3714,7 +3717,7 @@ public sealed class ChannelStats
             Transactions, Successes, Timeouts, CrcErrors, ExceptionResponses, FramingErrors);
     }
 
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Counters channel = new();
     private readonly Dictionary<byte, Counters> perSlave = [];
 
@@ -4054,7 +4057,7 @@ public sealed class PollScheduler(IClock clock, TimeSpan maxBackoff)
         public int BackoffMultiplier { get; set; } = 1;
     }
 
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Dictionary<string, Entry> entries = [];
 
     public IReadOnlyList<string> Keys
@@ -5030,7 +5033,7 @@ namespace EsModbus.Core.Historian;
 /// </summary>
 public sealed class TrendBuffer(TimeSpan window, int maxSamplesPerTag)
 {
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Dictionary<TagKey, Queue<TagSample>> series = [];
 
     public int TagCount
@@ -5387,7 +5390,7 @@ public sealed class CsvHistorian(
 
     private readonly record struct LastWrite(double Value, TagQuality Quality, DateTimeOffset When);
 
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Dictionary<TagKey, LastWrite> lastWrites = [];
 
     private StreamWriter? writer;
@@ -5835,7 +5838,7 @@ public sealed class EngineHost : IDisposable
     private readonly IClock clock;
     private readonly EngineHostOptions options;
     private readonly List<ChannelHandle> channels = [];
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly HashSet<TagKey> pending = [];
 
     private DateTimeOffset lastFlush;
@@ -6377,6 +6380,13 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly Dictionary<TagKey, ObservableTag> rows = [];
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
 
+    /// <summary>
+    /// Captured on the UI thread at construction. Resolving Dispatcher.CurrentDispatcher
+    /// inside a worker-thread callback would return that worker's dispatcher, so the
+    /// marshal would silently do nothing and the UI update would throw.
+    /// </summary>
+    private readonly Dispatcher uiDispatcher = Dispatcher.CurrentDispatcher;
+
     [ObservableProperty]
     private string? selectedWorkspaceName;
 
@@ -6421,8 +6431,11 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (ChannelHandle handle in services.Engine.Channels)
         {
             ChannelNode node = Channels.First(c => c.Id == handle.Id);
+
+            // BeginInvoke, not Invoke: Invoke would block the polling thread until
+            // the UI thread drains its queue.
             handle.Worker.StateChanged += (_, e) =>
-                Dispatcher.CurrentDispatcher.Invoke(() => node.State = e.State);
+                uiDispatcher.BeginInvoke(() => node.State = e.State);
         }
     }
 
@@ -6599,8 +6612,8 @@ public sealed class QualityBrushConverter : IValueConverter
                         <HierarchicalDataTemplate.ItemTemplate>
                             <DataTemplate>
                                 <TextBlock>
-                                    <Run Text="{Binding DisplayName}" />
-                                    <Run Text="{Binding SlaveId, StringFormat=' (id {0})'}"
+                                    <Run Text="{Binding DisplayName, Mode=OneWay}" />
+                                    <Run Text="{Binding SlaveId, Mode=OneWay, StringFormat=' (id {0})'}"
                                          Foreground="Gray" />
                                 </TextBlock>
                             </DataTemplate>
@@ -6855,7 +6868,7 @@ public readonly record struct LogEntry(
 /// <summary>Bounded ring, so an unattended overnight run cannot exhaust memory.</summary>
 public sealed class LogSink(int capacity, IClock clock)
 {
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Queue<LogEntry> entries = new();
 
     public event EventHandler<LogEntry>? Written;
@@ -7106,25 +7119,30 @@ foreach (TagKey key in rows.Keys)
 OnPropertyChanged(nameof(Trend));
 ```
 
-And inside the existing `StateChanged` subscription loop, add the log write:
+And replace the existing `StateChanged` subscription body so it also logs. Keep using
+the captured `uiDispatcher` and `BeginInvoke` — `Dispatcher.CurrentDispatcher` resolved
+inside a worker-thread callback returns the *worker's* dispatcher, and `Invoke` would
+block the polling thread:
 
 ```csharp
 handle.Worker.StateChanged += (_, e) =>
-    Dispatcher.CurrentDispatcher.Invoke(() =>
-    {
-        node.State = e.State;
-        Log.Write(
-            e.State == ChannelState.Disconnected ? LogLevel.Error : LogLevel.Info,
-            handle.Id,
-            e.Reason ?? e.State.ToString());
-    });
+{
+    // Log from the worker thread: LogSink is thread-safe, and its Written
+    // handler does the marshalling once, in one place.
+    Log.Write(
+        e.State == ChannelState.Disconnected ? LogLevel.Error : LogLevel.Info,
+        handle.Id,
+        e.Reason ?? e.State.ToString());
+
+    uiDispatcher.BeginInvoke(() => node.State = e.State);
+};
 ```
 
 Finally, in the constructor, mirror the sink into the bound collection:
 
 ```csharp
 Log.Written += (_, entry) =>
-    Dispatcher.CurrentDispatcher.Invoke(() =>
+    uiDispatcher.BeginInvoke(() =>
     {
         LogEntries.Add(entry);
 
@@ -7203,7 +7221,11 @@ Run: `dotnet run --project src/EsModbus.App`
 Check each of these against the `demo` workspace from Task 20:
 1. All four tabs render: Live Values, Trend, Channel Health, Log.
 2. **Start** with the non-existent COM9 adds an `Error` line to the Log tab naming `bus-1`, and the window stays responsive.
-3. The Channel Health tab shows a `bus-1 / channel` row whose Timeout count climbs.
+3. The Channel Health tab shows a `bus-1 / channel` row. Note its counters stay at
+   zero against a non-existent port: `ChannelStats` counts *transaction* outcomes,
+   and a channel whose port never opens attempts no transactions. Counters only
+   move once a port opens and a request is actually sent. To see them climb, use
+   the working-port check in step 7 instead.
 4. The Trend tab's dropdown lists `meter-1/voltage`. Selecting it renders an empty plot without throwing.
 5. With a working port, the trend plot draws a line and the success rate rises above zero.
 

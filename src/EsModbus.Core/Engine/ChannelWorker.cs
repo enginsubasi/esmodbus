@@ -1,0 +1,563 @@
+using EsModbus.Core.Diagnostics;
+using EsModbus.Core.Profiles;
+using EsModbus.Core.Protocol;
+using EsModbus.Core.Time;
+using EsModbus.Core.Transport;
+using EsModbus.Core.Values;
+using EsModbus.Core.Workspaces;
+
+namespace EsModbus.Core.Engine;
+
+/// <summary>
+/// Owns one COM port on one thread and runs one transaction at a time, because
+/// RS-485 is half-duplex and concurrent transactions on a bus are collisions
+/// rather than races that locking could resolve.
+/// </summary>
+public sealed class ChannelWorker : IDisposable
+{
+    private sealed record ScheduledGroup(
+        DeviceInstance Device,
+        IReadOnlyList<PollRequest> Requests,
+        IReadOnlyList<TagKey> TagKeys);
+
+    private static readonly TimeSpan MinReconnectDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MaxReconnectDelay = TimeSpan.FromSeconds(30);
+
+    private readonly ChannelConfig config;
+    private readonly Func<ISerialTransport> transportFactory;
+    private readonly TagCache cache;
+    private readonly ChannelStats stats;
+    private readonly IClock clock;
+    private readonly Action<TimeSpan> sleep;
+    private readonly PollScheduler scheduler;
+    private readonly Dictionary<string, ScheduledGroup> groups = [];
+    private readonly List<TagKey> tagKeys = [];
+    private readonly TimeSpan interFrameDelay;
+    private readonly TimeSpan responseTimeout;
+
+    private readonly object stateGate = new();
+
+    private ISerialTransport? transport;
+    private ModbusRtuClient? client;
+    private CancellationTokenSource? cancellation;
+    private Thread? thread;
+    private TimeSpan reconnectDelay = MinReconnectDelay;
+    private DateTimeOffset nextConnectAttempt = DateTimeOffset.MinValue;
+    private ChannelState state = ChannelState.Stopped;
+
+    public ChannelWorker(
+        ChannelConfig config,
+        IReadOnlyDictionary<string, DeviceProfile> profiles,
+        Func<ISerialTransport> transportFactory,
+        TagCache cache,
+        ChannelStats stats,
+        IClock clock,
+        Action<TimeSpan>? sleep = null)
+    {
+        this.config = config;
+        this.transportFactory = transportFactory;
+        this.cache = cache;
+        this.stats = stats;
+        this.clock = clock;
+        this.sleep = sleep ?? Thread.Sleep;
+
+        interFrameDelay = config.InterFrameDelay();
+        responseTimeout = TimeSpan.FromMilliseconds(config.ResponseTimeoutMs);
+        scheduler = new PollScheduler(clock, MaxReconnectDelay);
+
+        BuildSchedule(profiles);
+    }
+
+    /// <summary>
+    /// Read by the caller's thread (<see cref="Stop"/>) and written by the worker
+    /// thread (<see cref="TryConnect"/>, <see cref="PollGroup"/>,
+    /// <see cref="HandlePortLoss"/>), so both sides go through <see cref="stateGate"/>
+    /// - the same guarded-field pattern as <c>TagCache</c> and <c>LogSink</c>.
+    /// Against a non-responding slave, one poll group's retries alone can run past
+    /// <see cref="Stop"/>'s join timeout, so this is a routine race, not a rare one.
+    /// </summary>
+    public ChannelState State
+    {
+        get
+        {
+            lock (stateGate)
+            {
+                return state;
+            }
+        }
+    }
+
+    public event EventHandler<ChannelStateChangedEventArgs>? StateChanged;
+
+    public IReadOnlyList<TagKey> TagKeys => tagKeys;
+
+    public void Start()
+    {
+        if (thread is not null)
+        {
+            return;
+        }
+
+        cancellation = new CancellationTokenSource();
+        CancellationToken token = cancellation.Token;
+
+        thread = new Thread(() =>
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    bool didWork;
+
+                    try
+                    {
+                        didWork = RunOnce();
+                    }
+                    catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+                    {
+                        // A genuinely lost or concurrently-disposed port. Nothing may
+                        // escape this thread: an unhandled exception here terminates
+                        // the whole process, not just this channel. Faults become
+                        // observable state instead, exactly like any other lost port,
+                        // including the reconnect back-off so a persistent fault does
+                        // not spin the loop hot.
+                        SafelyHandleFault(() => HandlePortLoss(exception));
+                        didWork = false;
+                    }
+                    catch (Exception exception)
+                    {
+                        // An unexpected, non-transport fault (a decode bug, say). The
+                        // port itself may still be healthy, so this does not tear it
+                        // down or force a reconnect cycle on the rest of the channel -
+                        // it only makes the fault observable. Nothing may escape this
+                        // thread regardless of cause.
+                        SafelyHandleFault(() => SetState(ChannelState.Disconnected, exception.Message));
+                        didWork = false;
+                    }
+
+                    if (!didWork)
+                    {
+                        TimeSpan wait = scheduler.TimeUntilNextDue();
+                        sleep(wait == Timeout.InfiniteTimeSpan || wait > MinReconnectDelay
+                            ? MinReconnectDelay
+                            : wait);
+                    }
+                }
+            }
+            finally
+            {
+                // Whoever is still running owns the port. The worker closes its own
+                // transport as its loop exits so a stopping thread that gave up on
+                // Join never disposes a transport this thread might still be using.
+                CloseTransport();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = $"esmodbus-{config.Id}",
+        };
+
+        thread.Start();
+    }
+
+    public void Stop()
+    {
+        cancellation?.Cancel();
+
+        bool joined = thread is null || thread.Join(TimeSpan.FromSeconds(2));
+
+        if (joined)
+        {
+            // The worker thread has genuinely exited (or never existed) and is no
+            // longer touching the transport, so it is safe to tear everything down
+            // from here.
+            thread = null;
+            cancellation?.Dispose();
+            cancellation = null;
+            CloseTransport();
+        }
+
+        // If the join timed out, `thread` and `cancellation` are deliberately left
+        // in place rather than cleared: cancellation is already requested, so a
+        // later Stop() call re-joins and re-evaluates instead of wrongly assuming
+        // the thread already exited just because the field was nulled. Clearing
+        // them here unconditionally previously let a second Stop() (or the
+        // Dispose() that calls into this) believe it was safe to close the
+        // transport while the worker thread was still running and still using it
+        // - exactly the disposal race this method exists to prevent. The worker
+        // thread closes its own transport in its own `finally` as its loop exits.
+
+        SafelyHandleFault(() => SetState(ChannelState.Stopped, "Stopped by request."));
+    }
+
+    /// <summary>
+    /// Executes at most one scheduler tick. Returns true when work was done.
+    /// <see cref="Start"/> calls this in a loop; tests call it directly.
+    /// </summary>
+    public bool RunOnce()
+    {
+        if (transport is null || !transport.IsOpen)
+        {
+            return TryConnect();
+        }
+
+        IReadOnlyList<string> due = scheduler.TakeDue();
+
+        if (due.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (string key in due)
+        {
+            if (!groups.TryGetValue(key, out ScheduledGroup? group))
+            {
+                continue;
+            }
+
+            bool completed;
+
+            try
+            {
+                completed = PollGroup(key, group);
+            }
+            catch
+            {
+                // Anything reaching here is a non-transport fault: PollGroup /
+                // ExecuteWithRetries already handle IOException/ObjectDisposedException
+                // internally and return false rather than throwing, and TakeDue()
+                // already advanced this key's NextDue once regardless of outcome. Without
+                // this, a persistent fault (a decode bug, say) would retry this specific
+                // group at full poll cadence forever instead of backing off like every
+                // other kind of failure. State handling for the fault itself remains
+                // Start()'s loop's responsibility; this only adds the missing scheduling
+                // back-off before letting the exception continue on its way there.
+                scheduler.ReportFailure(key);
+                throw;
+            }
+
+            if (!completed)
+            {
+                // The port vanished; abandon the rest of this tick.
+                return true;
+            }
+        }
+
+        return true;
+    }
+
+    public void Dispose()
+    {
+        // Stop() already owns whether it is safe to close the transport here (it
+        // is not, if the worker thread is still running past the join timeout).
+        // Disposing it unconditionally here would reopen exactly the disposal
+        // race Stop() exists to avoid.
+        Stop();
+    }
+
+    private void BuildSchedule(IReadOnlyDictionary<string, DeviceProfile> profiles)
+    {
+        foreach (DeviceInstance device in config.Devices.Where(d => d.Enabled))
+        {
+            if (!profiles.TryGetValue(device.ProfileId, out DeviceProfile? profile))
+            {
+                // A workspace referencing a deleted profile must not crash the channel.
+                continue;
+            }
+
+            foreach (PollGroupDefinition pollGroup in profile.PollGroups)
+            {
+                IReadOnlyList<PollRequest> requests =
+                    PollGroupBuilder.Build(device, profile, pollGroup.Name);
+
+                if (requests.Count == 0)
+                {
+                    continue;
+                }
+
+                int intervalMs = device.IntervalMsFor(pollGroup);
+
+                if (intervalMs <= 0)
+                {
+                    // PollScheduler.Register throws on a non-positive interval. A single
+                    // misconfigured poll group must not crash the whole channel any more
+                    // than a device referencing a deleted profile should; skip just this
+                    // group so every other device and poll group still runs.
+                    continue;
+                }
+
+                List<TagKey> keys =
+                [
+                    .. requests
+                        .SelectMany(request => request.Tags)
+                        .Select(entry => new TagKey(device.Id, entry.Tag.Name)),
+                ];
+
+                // The poll-group-name half of this key must fold case (see
+                // PollGroupBuilder): two PollGroupDefinitions differing only by
+                // case - "Fast" and "fast" - describe tags PollGroupBuilder now
+                // merges into an identical request set for either name, so both
+                // loop iterations must land on the SAME schedule entry or the
+                // group gets registered and polled twice, doubling traffic on a
+                // half-duplex bus. Normalizing just this segment (rather than
+                // making the dictionary itself OrdinalIgnoreCase) keeps device.Id
+                // equality ordinal, matching every other place device ids are
+                // compared - device ids are not one of the three name kinds
+                // (profile id, tag name, poll-group name) the domain-wide
+                // case-insensitive rule covers, and a case-insensitive dictionary
+                // here would silently merge two distinct devices whose ids differ
+                // only by case into one ScheduledGroup, silently dropping one
+                // device's tags from the schedule entirely.
+                string key = $"{device.Id}|{pollGroup.Name.ToUpperInvariant()}";
+                groups[key] = new ScheduledGroup(device, requests, keys);
+                tagKeys.AddRange(keys);
+
+                scheduler.Register(key, TimeSpan.FromMilliseconds(intervalMs));
+            }
+        }
+    }
+
+    private bool TryConnect()
+    {
+        if (clock.UtcNow < nextConnectAttempt)
+        {
+            return false;
+        }
+
+        SetState(ChannelState.Connecting, $"Opening {config.Serial.PortName}.");
+
+        try
+        {
+            transport = transportFactory();
+            transport.Open();
+            client = new ModbusRtuClient(transport, responseTimeout);
+            reconnectDelay = MinReconnectDelay;
+            SetState(ChannelState.Connected, null);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            CloseTransport();
+            ScheduleReconnect();
+            SetState(ChannelState.Disconnected, exception.Message);
+            return false;
+        }
+    }
+
+    private bool PollGroup(string schedulerKey, ScheduledGroup group)
+    {
+        bool allSucceeded = true;
+
+        foreach (PollRequest request in group.Requests)
+        {
+            TransactionOutcome outcome = ExecuteWithRetries(request, group.Device.Id);
+
+            if (outcome == TransactionOutcome.PortLost)
+            {
+                return false;
+            }
+
+            if (outcome == TransactionOutcome.Failed)
+            {
+                allSucceeded = false;
+                cache.MarkBad(
+                    request.Tags.Select(entry => new TagKey(group.Device.Id, entry.Tag.Name)),
+                    clock.UtcNow);
+            }
+        }
+
+        if (allSucceeded)
+        {
+            scheduler.ReportSuccess(schedulerKey);
+
+            // A non-transport fault (a decode bug, say) sets Disconnected without
+            // closing the transport - see the catch in Start()'s loop - so that an
+            // otherwise-healthy port is not torn down over a bug that has nothing
+            // to do with it. But that leaves nothing to ever report the channel as
+            // working again: TryConnect() is the only other place that sets state,
+            // and it never runs while the transport is still open. A poll group
+            // that gets here has, by construction, just completed a fully
+            // successful transaction on the still-open transport, which is
+            // conclusive proof the channel is working - so report that. SetState
+            // is a no-op when already Connected, so this stays silent in the
+            // normal case and only fires on genuine recovery.
+            if (State == ChannelState.Disconnected)
+            {
+                // Every other SetState call reachable from this thread is wrapped in
+                // SafelyHandleFault; this was the one that was not. A throwing
+                // StateChanged subscriber escaping here would land in RunOnce's
+                // catch after scheduler.ReportSuccess already ran for this tick,
+                // firing ReportFailure for the same success and then flipping back
+                // to Disconnected right after a genuine recovery.
+                SafelyHandleFault(() => SetState(ChannelState.Connected, null));
+            }
+        }
+        else
+        {
+            scheduler.ReportFailure(schedulerKey);
+        }
+
+        return true;
+    }
+
+    private enum TransactionOutcome
+    {
+        Succeeded,
+        Failed,
+        PortLost,
+    }
+
+    private TransactionOutcome ExecuteWithRetries(PollRequest request, string deviceId)
+    {
+        for (int attempt = 0; attempt < Math.Max(1, config.RetryCount); attempt++)
+        {
+            try
+            {
+                Execute(request, deviceId);
+                stats.RecordSuccess(request.SlaveId);
+                return TransactionOutcome.Succeeded;
+            }
+            catch (ModbusExceptionResponseException)
+            {
+                // The slave rejected the request itself. Repeating it is pure bus noise.
+                stats.RecordExceptionResponse(request.SlaveId);
+                return TransactionOutcome.Failed;
+            }
+            catch (ModbusTimeoutException)
+            {
+                stats.RecordTimeout(request.SlaveId);
+            }
+            catch (ModbusCrcException)
+            {
+                stats.RecordCrcError(request.SlaveId);
+            }
+            catch (ModbusFramingException)
+            {
+                stats.RecordFramingError(request.SlaveId);
+            }
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+            {
+                // ObjectDisposedException means a concurrent Stop()/Close() disposed
+                // the transport out from under an in-flight transaction. That is a
+                // lost port exactly like an IOException, not a bug to crash on.
+                HandlePortLoss(exception);
+                return TransactionOutcome.PortLost;
+            }
+        }
+
+        return TransactionOutcome.Failed;
+    }
+
+    private void Execute(PollRequest request, string deviceId)
+    {
+        try
+        {
+            ModbusRtuClient active = client
+                ?? throw new IOException("Channel has no open client.");
+
+            DateTimeOffset now = clock.UtcNow;
+            List<KeyValuePair<TagKey, TagSample>> updates = [];
+
+            if (request.FunctionCode.IsBitFunction())
+            {
+                bool[] bits = active.ReadBits(
+                    request.SlaveId, request.FunctionCode, request.StartAddress, request.Quantity);
+
+                foreach (PollRequestTag entry in request.Tags)
+                {
+                    updates.Add(new(
+                        new TagKey(deviceId, entry.Tag.Name),
+                        TagValueDecoder.DecodeBit(entry.Tag, bits, entry.RegisterOffset, now)));
+                }
+            }
+            else
+            {
+                ushort[] registers = active.ReadRegisters(
+                    request.SlaveId, request.FunctionCode, request.StartAddress, request.Quantity);
+
+                foreach (PollRequestTag entry in request.Tags)
+                {
+                    updates.Add(new(
+                        new TagKey(deviceId, entry.Tag.Name),
+                        TagValueDecoder.DecodeRegisters(entry.Tag, registers, entry.RegisterOffset, now)));
+                }
+            }
+
+            cache.UpdateMany(updates);
+        }
+        finally
+        {
+            // RTU requires 3.5 character times of silence between frames. This must
+            // run after every transaction outcome, not just success: a CRC error,
+            // a framing error and an exception response all reach here via this
+            // finally on their way back out to ExecuteWithRetries, and skipping the
+            // gap on exactly those paths means the next attempt - a retry, or the
+            // next request in the group - transmits with zero silence after a
+            // corrupted frame's last byte, degrading an already-marginal bus
+            // further. (A timeout already leaves the bus silent for the whole
+            // timeout, so the extra gap in that one case is harmless, not required.)
+            sleep(interFrameDelay);
+        }
+    }
+
+    private void HandlePortLoss(Exception exception)
+    {
+        CloseTransport();
+        cache.MarkBad(tagKeys, clock.UtcNow);
+        ScheduleReconnect();
+        SetState(ChannelState.Disconnected, exception.Message);
+    }
+
+    private void ScheduleReconnect()
+    {
+        nextConnectAttempt = clock.UtcNow + reconnectDelay;
+        reconnectDelay = reconnectDelay * 2 > MaxReconnectDelay
+            ? MaxReconnectDelay
+            : reconnectDelay * 2;
+    }
+
+    private void CloseTransport()
+    {
+        transport?.Dispose();
+        transport = null;
+        client = null;
+    }
+
+    private void SetState(ChannelState newState, string? reason)
+    {
+        lock (stateGate)
+        {
+            if (state == newState)
+            {
+                return;
+            }
+
+            state = newState;
+        }
+
+        // Raised outside the lock: StateChanged runs arbitrary caller code (the
+        // UI's marshalling, logging, ...), and invoking that while still holding
+        // stateGate would risk a deadlock against anything that reads State from
+        // inside its own handler.
+        StateChanged?.Invoke(this, new ChannelStateChangedEventArgs(newState, reason));
+    }
+
+    /// <summary>
+    /// Runs a fault-handling step (a state transition, closing the transport, ...)
+    /// and swallows anything it throws. <see cref="StateChanged"/> subscribers run
+    /// arbitrary caller code; a bug in one must not propagate out of a fault handler
+    /// and crash the caller of <see cref="Stop"/>, or, worse, terminate the whole
+    /// process from inside <see cref="Start"/>'s background thread. There is nowhere
+    /// lower to report it to in Phase 1, so it is dropped here.
+    /// </summary>
+    private static void SafelyHandleFault(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch
+        {
+        }
+    }
+}

@@ -1,0 +1,132 @@
+<Window x:Class="EsModbus.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:converters="clr-namespace:EsModbus.App.Converters"
+        xmlns:sp="clr-namespace:ScottPlot.WPF;assembly=ScottPlot.WPF"
+        Title="esmodbus" Height="720" Width="1180">
+    <Window.Resources>
+        <converters:QualityBrushConverter x:Key="QualityBrush" />
+    </Window.Resources>
+    <DockPanel>
+        <ToolBar DockPanel.Dock="Top">
+            <ComboBox Width="180"
+                      ItemsSource="{Binding WorkspaceNames}"
+                      SelectedItem="{Binding SelectedWorkspaceName}" />
+            <Button Content="Open" Command="{Binding OpenWorkspaceCommand}" />
+            <Separator />
+            <Button Content="Start" Command="{Binding StartCommand}" />
+            <Button Content="Stop" Command="{Binding StopCommand}" />
+            <Separator />
+            <Button Content="Export CSV" Command="{Binding ExportWideCsvCommand}" />
+            <Separator />
+            <Button Content="Profiles…" Command="{Binding OpenProfileEditorCommand}" />
+            <Button Content="Workspaces…" Command="{Binding OpenWorkspaceEditorCommand}" />
+            <Button Content="Settings…" Command="{Binding OpenSettingsCommand}" />
+        </ToolBar>
+
+        <StatusBar DockPanel.Dock="Bottom">
+            <TextBlock Text="{Binding StatusMessage}" />
+        </StatusBar>
+
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="260" />
+                <ColumnDefinition Width="4" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <TreeView Grid.Column="0" ItemsSource="{Binding Channels}">
+                <TreeView.ItemTemplate>
+                    <HierarchicalDataTemplate ItemsSource="{Binding Devices}">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{Binding Id}" FontWeight="Bold" />
+                            <TextBlock Text="{Binding State}" Margin="8,0,0,0" Foreground="Gray" />
+                        </StackPanel>
+                        <HierarchicalDataTemplate.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock>
+                                    <Run Text="{Binding DisplayName, Mode=OneWay}" />
+                                    <Run Text="{Binding SlaveId, Mode=OneWay, StringFormat=' (id {0})'}"
+                                         Foreground="Gray" />
+                                </TextBlock>
+                            </DataTemplate>
+                        </HierarchicalDataTemplate.ItemTemplate>
+                    </HierarchicalDataTemplate>
+                </TreeView.ItemTemplate>
+            </TreeView>
+
+            <GridSplitter Grid.Column="1" Width="4" HorizontalAlignment="Stretch" />
+
+            <TabControl Grid.Column="2">
+                <TabItem Header="Live Values">
+                    <DataGrid ItemsSource="{Binding Tags}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              EnableRowVirtualization="True">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Device" Binding="{Binding DeviceName}" Width="140" />
+                            <DataGridTextColumn Header="Tag" Binding="{Binding TagName}" Width="200" />
+                            <DataGridTextColumn Header="Value" Binding="{Binding DisplayValue}" Width="120">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground"
+                                                Value="{Binding Quality, Converter={StaticResource QualityBrush}}" />
+                                        <Setter Property="HorizontalAlignment" Value="Right" />
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
+                            <DataGridTextColumn Header="Unit" Binding="{Binding Unit}" Width="70" />
+                            <DataGridTextColumn Header="Quality" Binding="{Binding Quality}" Width="80" />
+                            <DataGridTextColumn Header="Updated (UTC)"
+                                                Binding="{Binding TimestampUtc, StringFormat=HH:mm:ss}"
+                                                Width="110" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </TabItem>
+
+                <TabItem x:Name="TrendTab" Header="Trend">
+                    <DockPanel>
+                        <ComboBox DockPanel.Dock="Top" Margin="4"
+                                  ItemsSource="{Binding Trend.AvailableTags}"
+                                  SelectedItem="{Binding Trend.SelectedTag}"
+                                  SelectionChanged="OnTrendTagChanged" />
+                        <sp:WpfPlot x:Name="TrendPlot" />
+                    </DockPanel>
+                </TabItem>
+
+                <TabItem Header="Channel Health">
+                    <DockPanel>
+                        <Button DockPanel.Dock="Top" HorizontalAlignment="Left" Margin="4"
+                                Content="Reset counters" Command="{Binding Health.ResetCommand}" />
+                        <DataGrid ItemsSource="{Binding Health.Rows}" AutoGenerateColumns="False" IsReadOnly="True">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Channel" Binding="{Binding Channel}" Width="100" />
+                                <DataGridTextColumn Header="Scope" Binding="{Binding Scope}" Width="90" />
+                                <DataGridTextColumn Header="Total" Binding="{Binding Transactions}" Width="80" />
+                                <DataGridTextColumn Header="OK" Binding="{Binding Successes}" Width="80" />
+                                <DataGridTextColumn Header="Timeout" Binding="{Binding Timeouts}" Width="80" />
+                                <DataGridTextColumn Header="CRC" Binding="{Binding CrcErrors}" Width="70" />
+                                <DataGridTextColumn Header="Exception" Binding="{Binding ExceptionResponses}" Width="90" />
+                                <DataGridTextColumn Header="Framing" Binding="{Binding FramingErrors}" Width="80" />
+                                <DataGridTextColumn Header="Success"
+                                                    Binding="{Binding SuccessRate, StringFormat=P1}" Width="80" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </DockPanel>
+                </TabItem>
+
+                <TabItem Header="Log">
+                    <DataGrid ItemsSource="{Binding LogEntries}" AutoGenerateColumns="False" IsReadOnly="True">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Time (UTC)"
+                                                Binding="{Binding TimestampUtc, StringFormat=HH:mm:ss}" Width="90" />
+                            <DataGridTextColumn Header="Level" Binding="{Binding Level}" Width="70" />
+                            <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="100" />
+                            <DataGridTextColumn Header="Message" Binding="{Binding Message}" Width="*" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </TabItem>
+            </TabControl>
+        </Grid>
+    </DockPanel>
+</Window>
