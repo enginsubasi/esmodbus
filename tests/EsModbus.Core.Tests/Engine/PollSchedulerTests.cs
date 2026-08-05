@@ -190,4 +190,27 @@ public class PollSchedulerTests
         clock.Advance(TimeSpan.FromSeconds(2));
         Assert.Equal(["a"], scheduler.TakeDue());
     }
+
+    [Fact]
+    public void PathologicalIntervalRatioDoesNotOverflow()
+    {
+        // 1-tick interval with large maxBackoff would overflow without structural protection
+        var clock = new FakeClock(DateTimeOffset.UnixEpoch);
+        var scheduler = new PollScheduler(clock, TimeSpan.FromSeconds(60));
+        scheduler.Register("a", TimeSpan.FromTicks(1));
+        scheduler.TakeDue();
+
+        // Enough failures to have overflowed int under old arithmetic
+        for (int i = 0; i < 40; i++)
+        {
+            scheduler.ReportFailure("a");
+        }
+
+        // Key should still back off, not become permanently due
+        clock.Advance(TimeSpan.FromSeconds(59));
+        Assert.Empty(scheduler.TakeDue());
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(["a"], scheduler.TakeDue());
+    }
 }
