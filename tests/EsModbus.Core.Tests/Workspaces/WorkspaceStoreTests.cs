@@ -24,6 +24,8 @@ public sealed class WorkspaceStoreTests : IDisposable
                     PortName = "COM3",
                     BaudRate = 19200,
                     Parity = Parity.Even,
+                    DataBits = 8,
+                    StopBits = StopBits.Two,
                 },
                 ResponseTimeoutMs = 800,
                 RetryCount = 2,
@@ -35,7 +37,17 @@ public sealed class WorkspaceStoreTests : IDisposable
                         DisplayName = "Meter 1",
                         ProfileId = "acme-meter",
                         SlaveId = 7,
+                        Enabled = true,
                         PollIntervalOverridesMs = { ["fast"] = 250 },
+                    },
+                    new DeviceInstance
+                    {
+                        Id = "meter-2",
+                        DisplayName = "Meter 2",
+                        ProfileId = "acme-meter",
+                        SlaveId = 8,
+                        Enabled = false,
+                        PollIntervalOverridesMs = { ["slow"] = 5000 },
                     },
                 ],
             },
@@ -50,18 +62,44 @@ public sealed class WorkspaceStoreTests : IDisposable
 
         Workspace loaded = store.Load("site-a");
 
+        // Assert Workspace properties
+        Assert.Equal("site-a", loaded.Name);
+
+        // Assert SchemaVersion is in the JSON file (not just defaulted)
+        string jsonContent = File.ReadAllText(Path.Combine(directory, "site-a.json"));
+        Assert.Contains("\"SchemaVersion\"", jsonContent);
         Assert.Equal(1, loaded.SchemaVersion);
+
         ChannelConfig channel = Assert.Single(loaded.Channels);
+
+        // Assert ChannelConfig properties
+        Assert.Equal("bus-1", channel.Id);
         Assert.Equal("COM3", channel.Serial.PortName);
         Assert.Equal(19200, channel.Serial.BaudRate);
         Assert.Equal(Parity.Even, channel.Serial.Parity);
+        Assert.Equal(8, channel.Serial.DataBits);
+        Assert.Equal(StopBits.Two, channel.Serial.StopBits);
         Assert.Equal(800, channel.ResponseTimeoutMs);
         Assert.Equal(2, channel.RetryCount);
 
-        DeviceInstance device = Assert.Single(channel.Devices);
-        Assert.Equal((byte)7, device.SlaveId);
-        Assert.True(device.Enabled);
-        Assert.Equal(250, device.PollIntervalOverridesMs["fast"]);
+        // Assert both devices are persisted with correct values
+        Assert.Equal(2, channel.Devices.Count);
+
+        DeviceInstance device1 = channel.Devices[0];
+        Assert.Equal("meter-1", device1.Id);
+        Assert.Equal("Meter 1", device1.DisplayName);
+        Assert.Equal("acme-meter", device1.ProfileId);
+        Assert.Equal((byte)7, device1.SlaveId);
+        Assert.True(device1.Enabled);
+        Assert.Equal(250, device1.PollIntervalOverridesMs["fast"]);
+
+        DeviceInstance device2 = channel.Devices[1];
+        Assert.Equal("meter-2", device2.Id);
+        Assert.Equal("Meter 2", device2.DisplayName);
+        Assert.Equal("acme-meter", device2.ProfileId);
+        Assert.Equal((byte)8, device2.SlaveId);
+        Assert.False(device2.Enabled);
+        Assert.Equal(5000, device2.PollIntervalOverridesMs["slow"]);
     }
 
     [Fact]
@@ -78,6 +116,17 @@ public sealed class WorkspaceStoreTests : IDisposable
     public void ListNamesReturnsEmptyWhenTheDirectoryDoesNotExist()
     {
         Assert.Empty(new WorkspaceStore(Path.Combine(directory, "missing")).ListNames());
+    }
+
+    [Fact]
+    public void ExistsReturnsFalseBeforeSaveAndTrueAfter()
+    {
+        var store = new WorkspaceStore(directory);
+        Assert.False(store.Exists("site-a"));
+
+        store.Save(SampleWorkspace());
+
+        Assert.True(store.Exists("site-a"));
     }
 
     [Fact]
