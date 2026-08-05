@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using EsModbus.Core.Profiles;
@@ -127,6 +128,18 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
             return;
         }
 
+        MessageBoxResult result = MessageBox.Show(
+            $"Delete profile '{profile.Id}'? This cannot be undone.",
+            "Delete profile",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning,
+            MessageBoxResult.No);
+
+        if (result != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
         store.Delete(profile.Id);
         Profiles.Remove(profile);
         SelectedProfile = null;
@@ -142,9 +155,13 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
             Profiles.Add(profile);
         }
 
-        foreach (Core.Storage.StoreLoadException error in store.LastErrors)
+        // Every failed file must be reported, not just the last one: a batch edit or
+        // botched import can corrupt several profiles at once, and a technician with
+        // one bad profile still needs to see all the others by path.
+        if (store.LastErrors.Count > 0)
         {
-            StatusMessage = $"Could not load {error.Path}.";
+            StatusMessage = string.Join(
+                "; ", store.LastErrors.Select(error => $"Could not load {error.Path}."));
         }
     }
 
@@ -165,7 +182,8 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
             return $"Tag name '{duplicate}' is used more than once.";
         }
 
-        HashSet<string> groups = [.. profile.PollGroups.Select(group => group.Name)];
+        HashSet<string> groups = new(
+            profile.PollGroups.Select(group => group.Name), StringComparer.OrdinalIgnoreCase);
 
         foreach (TagDefinition tag in profile.Tags)
         {
