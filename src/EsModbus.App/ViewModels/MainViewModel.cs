@@ -111,6 +111,12 @@ public sealed partial class MainViewModel : ObservableObject
         BuildTree();
         BuildRows();
 
+        // Trend is replaced wholesale below, so its tag list resets naturally.
+        // Health is a single long-lived instance with no equivalent replacement,
+        // so a stale channel from the previous workspace would otherwise linger
+        // in the grid forever alongside the new one.
+        Health.Reset();
+
         Trend = new TrendViewModel(services.Engine!.Trend);
 
         foreach (TagKey key in rows.Keys)
