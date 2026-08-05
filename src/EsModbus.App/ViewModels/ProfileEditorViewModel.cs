@@ -118,7 +118,11 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
             return;
         }
 
-        HashSet<string> existing = [.. Tags.Select(tag => tag.Name)];
+        // Matches Validate()'s OrdinalIgnoreCase duplicate-name check: dedup must use
+        // the same equality rule the save-time validator uses, or an import that looks
+        // clean (no case-only collision detected here) can still get refused on Save.
+        HashSet<string> existing = new(
+            Tags.Select(tag => tag.Name), StringComparer.OrdinalIgnoreCase);
         int added = 0;
         int skipped = 0;
 
@@ -135,8 +139,10 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
             added++;
         }
 
-        // Imported tags may name poll groups the profile does not have yet.
-        HashSet<string> groups = [.. PollGroups.Select(group => group.Name)];
+        // Imported tags may name poll groups the profile does not have yet. Same
+        // equality rule as above, for the same reason.
+        HashSet<string> groups = new(
+            PollGroups.Select(group => group.Name), StringComparer.OrdinalIgnoreCase);
 
         foreach (string missing in Tags.Select(tag => tag.PollGroup).Distinct().Where(g => !groups.Contains(g)))
         {
