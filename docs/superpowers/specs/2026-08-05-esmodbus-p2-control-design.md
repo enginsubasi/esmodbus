@@ -102,8 +102,8 @@ operator edits a value in the Live Values grid
 
 Three properties this path must hold:
 
-**The write queue is capped.** The worker drains at most a fixed number of
-writes per tick, then polls. Without the cap an operator holding a key down
+**The write queue is capped.** The worker drains at most `MaxWritesPerTick`
+writes per tick, default **4**, then polls. Without the cap an operator holding a key down
 stops the bus reading anything, which is the failure the Phase 1 spec's
 "bounded, so a burst of writes cannot starve monitoring" clause anticipated.
 
@@ -127,7 +127,7 @@ Phase 1's rule holds: faults become observable state; nothing throws into the UI
 | Modbus exception response | Logged `Failed` with the exception code. **Not retried** — the slave rejected the request itself, so repeating it is bus noise |
 | Timeout or CRC error | Retried per the channel's existing `RetryCount`, then `Failed` |
 | Port lost mid-write | The existing port-loss path runs. Logged `Failed`. The write is **not** replayed on reconnect |
-| Read-back fails | Logged `Written` with an empty read-back column and a reason. **Not** logged as a failure |
+| Read-back fails | Logged `Written` with an empty read-back column and a reason. **Not** logged as a failure. The tag's cache entry is marked `Uncertain` — the write went out, but what the device now holds is unknown, which is exactly what that quality level exists for |
 
 Two of these are deliberate and worth stating explicitly.
 
