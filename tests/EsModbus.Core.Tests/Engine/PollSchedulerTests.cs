@@ -14,6 +14,41 @@ public class PollSchedulerTests
     }
 
     [Fact]
+    public void ConstructorRejectsZeroMaxBackoff()
+    {
+        var clock = new FakeClock(DateTimeOffset.UnixEpoch);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PollScheduler(clock, TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void ConstructorRejectsNegativeMaxBackoff()
+    {
+        var clock = new FakeClock(DateTimeOffset.UnixEpoch);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PollScheduler(clock, TimeSpan.FromSeconds(-1)));
+    }
+
+    [Fact]
+    public void ConstructorRejectsMaxBackoffGreaterThanOneDay()
+    {
+        var clock = new FakeClock(DateTimeOffset.UnixEpoch);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PollScheduler(clock, TimeSpan.FromDays(2)));
+    }
+
+    [Fact]
+    public void RegisterRejectsZeroInterval()
+    {
+        (PollScheduler scheduler, _) = Create();
+        Assert.Throws<ArgumentOutOfRangeException>(() => scheduler.Register("a", TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void RegisterRejectsNegativeInterval()
+    {
+        (PollScheduler scheduler, _) = Create();
+        Assert.Throws<ArgumentOutOfRangeException>(() => scheduler.Register("a", TimeSpan.FromSeconds(-1)));
+    }
+
+    [Fact]
     public void ANewlyRegisteredKeyIsDueImmediately()
     {
         (PollScheduler scheduler, _) = Create();
@@ -192,25 +227,27 @@ public class PollSchedulerTests
     }
 
     [Fact]
-    public void PathologicalIntervalRatioDoesNotOverflow()
+    public void BoundaryIntervalRatioBacksOffToMaxBackoff()
     {
-        // 1-tick interval with large maxBackoff would overflow without structural protection
+        // 1-tick interval with 1 day cap (the boundary validation permits)
+        // This is the most extreme ratio validation allows: 86.4 trillion doublings needed to reach cap
         var clock = new FakeClock(DateTimeOffset.UnixEpoch);
-        var scheduler = new PollScheduler(clock, TimeSpan.FromSeconds(60));
+        var scheduler = new PollScheduler(clock, TimeSpan.FromDays(1));
         scheduler.Register("a", TimeSpan.FromTicks(1));
         scheduler.TakeDue();
 
-        // Enough failures to have overflowed int under old arithmetic
-        for (int i = 0; i < 40; i++)
+        // Enough failures to stabilize the multiplier at maxBackoff
+        // At 1 tick per interval, about 51 doublings reaches 1-day cap and stays there
+        for (int i = 0; i < 60; i++)
         {
             scheduler.ReportFailure("a");
         }
 
-        // Key should still back off, not become permanently due
-        clock.Advance(TimeSpan.FromSeconds(59));
+        // Key should have stabilized to maxBackoff (1 day), not overflow or crash
+        clock.Advance(TimeSpan.FromDays(1).Subtract(TimeSpan.FromMilliseconds(1)));
         Assert.Empty(scheduler.TakeDue());
 
-        clock.Advance(TimeSpan.FromSeconds(2));
+        clock.Advance(TimeSpan.FromMilliseconds(2));
         Assert.Equal(["a"], scheduler.TakeDue());
     }
 }

@@ -6,7 +6,7 @@ namespace EsModbus.Core.Engine;
 /// Decides which poll groups are due. Back-off is per key, so one dead register
 /// block does not slow down the rest of the device.
 /// </summary>
-public sealed class PollScheduler(IClock clock, TimeSpan maxBackoff)
+public sealed class PollScheduler
 {
     private sealed class Entry(TimeSpan interval, DateTimeOffset nextDue)
     {
@@ -17,8 +17,22 @@ public sealed class PollScheduler(IClock clock, TimeSpan maxBackoff)
         public long BackoffMultiplier { get; set; } = 1;
     }
 
+    private readonly IClock clock;
+    private readonly TimeSpan maxBackoff;
     private readonly object gate = new();
     private readonly Dictionary<string, Entry> entries = [];
+
+    public PollScheduler(IClock clock, TimeSpan maxBackoff)
+    {
+        if (maxBackoff <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(maxBackoff), "maxBackoff must be positive");
+
+        if (maxBackoff > TimeSpan.FromDays(1))
+            throw new ArgumentOutOfRangeException(nameof(maxBackoff), "maxBackoff must not exceed 1 day");
+
+        this.clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        this.maxBackoff = maxBackoff;
+    }
 
     public IReadOnlyList<string> Keys
     {
@@ -34,6 +48,9 @@ public sealed class PollScheduler(IClock clock, TimeSpan maxBackoff)
     /// <summary>A new key is due at once, so a fresh channel starts polling immediately.</summary>
     public void Register(string key, TimeSpan interval)
     {
+        if (interval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(interval), "interval must be positive");
+
         lock (gate)
         {
             entries[key] = new Entry(interval, clock.UtcNow);
