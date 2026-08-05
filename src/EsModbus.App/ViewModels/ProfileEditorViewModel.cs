@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -232,6 +233,20 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(profile.Id) || string.IsNullOrWhiteSpace(profile.Name))
         {
             return "Id and Name are required.";
+        }
+
+        // ProfileStore.PathFor combines this Id straight into a file path with no
+        // sanitizing of its own. A '/' or '\' makes JsonStore.Write create and
+        // write into a subdirectory that LoadAll/ListNames (which enumerate only
+        // the top level) never sees again - Save reports success and the file
+        // is effectively gone. A ':' throws a raw IOException out of Save. Both
+        // are entirely plausible in a hand-typed id; reject them here, at the
+        // one point the profile author can still fix it.
+        int invalidIdChar = profile.Id.IndexOfAny(Path.GetInvalidFileNameChars());
+
+        if (invalidIdChar >= 0)
+        {
+            return $"Profile id cannot contain '{profile.Id[invalidIdChar]}'.";
         }
 
         string? duplicate = profile.Tags
