@@ -36,7 +36,7 @@ Three seams exist for this work and are used as intended:
 |---|---|---|
 | `TagAccess`, `Min`, `Max`, `EnumMap` | Persisted on every tag, round-tripped, deliberately unenforced | Become the write policy's rule inputs |
 | `ChannelWorker.RunOnce` | Documented as the extension point; no queue, because Phase 1 had one producer and nothing to prioritise | Gains a write queue drained ahead of polling |
-| `ModbusRtuClient` | Write function codes present in the enum, no write transactions | Gains `WriteSingleRegister` and `WriteSingleCoil` |
+| `ModbusRtuClient` | Write function codes present in the enum, no write transactions | Gains `WriteSingleCoil`, `WriteSingleRegister` and `WriteMultipleRegisters` |
 
 Profiles authored during Phase 1 stay valid — nothing in the tag model changes.
 
@@ -64,7 +64,10 @@ EsModbus.Core/
     WorkspaceValidator.cs    moved likewise
     WritePolicy.cs           new — Access, Min, Max, EnumMap; one rule set
   Protocol/
-    ModbusRtuClient.cs       + WriteSingleRegister (FC 06), WriteSingleCoil (FC 05)
+    ModbusRtuClient.cs       + WriteSingleCoil (FC 05), WriteSingleRegister (FC 06),
+                               WriteMultipleRegisters (FC 16)
+  Values/
+    TagValueEncoder.cs       new — the inverse of TagValueDecoder
   Engine/
     WriteRequest.cs          new — device id, tag, value, correlation id
     ChannelWorker.cs         + a capped write queue drained before TakeDue()
@@ -90,12 +93,16 @@ implementations will.
 ```
 operator edits a value in the Live Values grid
   -> WritePolicy.Check(tag, value)          UI side; reject early, show the reason
-  -> confirmation dialog: device, tag, old value -> new value
+  -> confirmation dialog: device, tag, old value -> new value, plus the raw
+     register value that will actually be sent. Shown on EVERY write; there is
+     no "do not ask again" — a write to a live device always costs one
+     deliberate second action
   -> EngineHost.Write(...) enqueues a WriteRequest on that channel's worker
   -> ChannelWorker.RunOnce drains the write queue BEFORE TakeDue()
        -> WritePolicy.Check(tag, value)     engine side; the last gate
-       -> ModbusRtuClient.WriteSingleRegister / WriteSingleCoil
-       -> read the tag back as a separate transaction
+       -> TagValueEncoder picks the function code and encodes the value (see 5.1)
+       -> ModbusRtuClient writes via FC 05, FC 06 or FC 16
+       -> read the tag back as a separate transaction, unless WriteOnly
        -> CsvAuditLog.Record(sent, readBack, result)
        -> TagCache.Update with the READ-BACK value, not the sent value
 ```
@@ -117,6 +124,50 @@ reintroduce the gap it was just fixed for.
 operator what they typed rather than what the device holds would hide the
 exact case read-back exists to catch.
 
+### 5.1 Which function code, and how the value is encoded
+
+`TagValueEncoder` is the inverse of Phase 1's `TagValueDecoder` and picks the
+function code from the tag:
+
+| Tag shape | Function code |
+|---|---|
+| Coil or discrete, `Bool` | FC 05, `WriteSingleCoil` |
+| One register (`Int16`, `UInt16`) | FC 06, `WriteSingleRegister` |
+| Two registers (`Int32`, `UInt32`, `Float32`) | FC 16, `WriteMultipleRegisters` |
+
+FC 16 is used **only** where a tag genuinely spans two registers. Some older
+devices implement FC 06 but not FC 16, so single-register writes must not be
+gratuitously widened.
+
+Encoding reverses the decode chain: apply `(value − Offset) ÷ Scale`, then
+**round to nearest** to reach an integer register value, then apply `WordOrder`
+for 32-bit types. The confirmation dialog shows the **raw value that will
+actually be sent** alongside the engineering value, so an operator entering
+23.75 at `Scale = 0.1` sees that 238 goes out, not 237.5. Rounding is never
+silent.
+
+`String` tags are not writable in Phase 2. Nothing rejects them at the profile
+level — they simply are not offered for editing in the grid.
+
+### 5.2 Bit writes are read-modify-write
+
+A tag with `BitIndex` addresses one bit of a packed register, so writing it
+means reading that register, flipping the bit, and writing the whole register
+back.
+
+This is safe from interference by another master: Modbus RTU is single-master
+and this application is the master, so nothing else initiates traffic on the
+bus between the read and the write. `ChannelWorker` performs the pair as an
+uninterrupted sequence on its own thread with no poll interleaved, so no
+transaction from this application can land between them either.
+
+The residual hazard is the **device itself** changing another bit of that
+register in the window — a status flag it sets on its own. That write would be
+lost. The window is one transaction wide and the risk is accepted; a technician
+toggling a control bit is not usually racing a device's own status updates.
+The audit row records the whole register value before and after, so a clobbered
+bit is at least visible after the fact.
+
 ## 6. Error handling
 
 Phase 1's rule holds: faults become observable state; nothing throws into the UI.
@@ -128,6 +179,7 @@ Phase 1's rule holds: faults become observable state; nothing throws into the UI
 | Timeout or CRC error | Retried per the channel's existing `RetryCount`, then `Failed` |
 | Port lost mid-write | The existing port-loss path runs. Logged `Failed`. The write is **not** replayed on reconnect |
 | Read-back fails | Logged `Written` with an empty read-back column and a reason. **Not** logged as a failure. The tag's cache entry is marked `Uncertain` — the write went out, but what the device now holds is unknown, which is exactly what that quality level exists for |
+| Tag is `WriteOnly` | Read-back is **skipped**, not attempted. Same outcome as a failed read-back: logged `Written`, empty read-back column, reason `"WriteOnly tag, not verifiable"`, cache marked `Uncertain`. A `WriteOnly` tag cannot be verified by definition, and pretending otherwise would be worse than saying so |
 
 Two of these are deliberate and worth stating explicitly.
 
@@ -165,9 +217,19 @@ The file is append-only in use. `CsvAuditLog` sits behind `IAuditLog` so the
 storage can change later without touching the engine, exactly as `IHistorian`
 does in Phase 1.
 
+**Audit files are never deleted.** No retention setting, no rotation beyond the
+daily file boundary. Writes are rare, so the files stay small, and an audit
+trail that removes its own evidence is worth less as proof than one that does
+not.
+
+For a `BitIndex` tag, `oldValue` and `readBackValue` record the **whole
+register**, not just the selected bit, so a bit clobbered by the
+read-modify-write in §5.2 is visible afterwards.
+
 ## 8. Testing
 
-`WritePolicy` is pure and gets table-driven coverage: every `TagAccess` value,
+`WritePolicy` and `TagValueEncoder` are pure and get table-driven coverage.
+Policy: every `TagAccess` value,
 boundaries at exactly `Min` and `Max` (not merely inside them), `EnumMap`
 membership and non-membership, and a tag with no limits set.
 
