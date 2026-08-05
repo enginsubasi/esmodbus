@@ -1,0 +1,76 @@
+<Window x:Class="EsModbus.App.Views.CsvImportWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Import register map from CSV" Height="620" Width="900">
+    <DockPanel>
+        <StatusBar DockPanel.Dock="Bottom">
+            <TextBlock Text="{Binding StatusMessage}" />
+        </StatusBar>
+
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6">
+            <Button Content="Choose file…" Command="{Binding BrowseCommand}" />
+            <TextBlock Text="{Binding FilePath}" Margin="8,4,0,0" />
+        </StackPanel>
+
+        <UniformGrid DockPanel.Dock="Top" Columns="4" Margin="6">
+            <StackPanel><TextBlock Text="Name (required)" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding NameColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Address (required)" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding AddressColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Description" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding DescriptionColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Unit" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding UnitColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Function code" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding FunctionCodeColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Data type" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding DataTypeColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Word order" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding WordOrderColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Bit index" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding BitIndexColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Scale" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding ScaleColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Offset" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding OffsetColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Access" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding AccessColumn}" /></StackPanel>
+            <StackPanel><TextBlock Text="Poll group" />
+                <ComboBox ItemsSource="{Binding Headers}" SelectedItem="{Binding PollGroupColumn}" /></StackPanel>
+        </UniformGrid>
+
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6">
+            <Button Content="Preview" Command="{Binding PreviewImportCommand}" />
+            <Button Content="Import" Margin="6,0,0,0" Click="OnImport"
+                    IsEnabled="{Binding CanImport}" />
+        </StackPanel>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="140" />
+            </Grid.RowDefinitions>
+
+            <DataGrid Grid.Row="0" ItemsSource="{Binding Preview}" AutoGenerateColumns="False"
+                      IsReadOnly="True">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="160" />
+                    <DataGridTextColumn Header="Function" Binding="{Binding FunctionCode}" Width="160" />
+                    <DataGridTextColumn Header="Address" Binding="{Binding Address}" Width="80" />
+                    <DataGridTextColumn Header="Type" Binding="{Binding DataType}" Width="90" />
+                    <DataGridTextColumn Header="Scale" Binding="{Binding Scale}" Width="70" />
+                    <DataGridTextColumn Header="Unit" Binding="{Binding Unit}" Width="60" />
+                    <DataGridTextColumn Header="Poll group" Binding="{Binding PollGroup}" Width="100" />
+                </DataGrid.Columns>
+            </DataGrid>
+
+            <DataGrid Grid.Row="1" ItemsSource="{Binding Errors}" AutoGenerateColumns="False"
+                      IsReadOnly="True">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Line" Binding="{Binding LineNumber}" Width="60" />
+                    <DataGridTextColumn Header="Skipped because" Binding="{Binding Message}" Width="*" />
+                </DataGrid.Columns>
+            </DataGrid>
+        </Grid>
+    </DockPanel>
+</Window>

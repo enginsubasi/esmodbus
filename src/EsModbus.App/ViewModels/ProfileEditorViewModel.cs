@@ -100,6 +100,53 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
         });
 
     [RelayCommand]
+    public void ImportCsv()
+    {
+        if (SelectedProfile is null)
+        {
+            StatusMessage = "Select or create a profile first.";
+            return;
+        }
+
+        var window = new Views.CsvImportWindow
+        {
+            Owner = System.Windows.Application.Current.MainWindow,
+        };
+
+        if (window.ShowDialog() != true || window.ViewModel.ImportedTags is null)
+        {
+            return;
+        }
+
+        HashSet<string> existing = [.. Tags.Select(tag => tag.Name)];
+        int added = 0;
+        int skipped = 0;
+
+        foreach (TagDefinition tag in window.ViewModel.ImportedTags)
+        {
+            // A duplicate name would fail validation on save, so refuse it here.
+            if (!existing.Add(tag.Name))
+            {
+                skipped++;
+                continue;
+            }
+
+            Tags.Add(tag);
+            added++;
+        }
+
+        // Imported tags may name poll groups the profile does not have yet.
+        HashSet<string> groups = [.. PollGroups.Select(group => group.Name)];
+
+        foreach (string missing in Tags.Select(tag => tag.PollGroup).Distinct().Where(g => !groups.Contains(g)))
+        {
+            PollGroups.Add(new PollGroupDefinition { Name = missing, IntervalMs = 1000 });
+        }
+
+        StatusMessage = $"Imported {added} tags, skipped {skipped} duplicates. Press Save to persist.";
+    }
+
+    [RelayCommand]
     public void Save()
     {
         if (SelectedProfile is not DeviceProfile profile)

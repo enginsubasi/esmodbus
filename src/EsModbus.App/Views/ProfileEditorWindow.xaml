@@ -11,6 +11,8 @@
             <Button Content="Add tag" Command="{Binding AddTagCommand}" />
             <Button Content="Remove tag" Command="{Binding RemoveTagCommand}" />
             <Button Content="Add poll group" Command="{Binding AddPollGroupCommand}" />
+            <Separator />
+            <Button Content="Import CSV…" Command="{Binding ImportCsvCommand}" />
         </ToolBar>
 
         <StatusBar DockPanel.Dock="Bottom">
