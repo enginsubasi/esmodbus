@@ -3472,7 +3472,7 @@ namespace EsModbus.Core.Engine;
 /// </summary>
 public sealed class TagCache
 {
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Dictionary<TagKey, TagSample> samples = [];
 
     public event EventHandler<TagChangedEventArgs>? Changed;
@@ -3718,7 +3718,7 @@ public sealed class ChannelStats
             Transactions, Successes, Timeouts, CrcErrors, ExceptionResponses, FramingErrors);
     }
 
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Counters channel = new();
     private readonly Dictionary<byte, Counters> perSlave = [];
 
@@ -4058,7 +4058,7 @@ public sealed class PollScheduler(IClock clock, TimeSpan maxBackoff)
         public int BackoffMultiplier { get; set; } = 1;
     }
 
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Dictionary<string, Entry> entries = [];
 
     public IReadOnlyList<string> Keys
@@ -5034,7 +5034,7 @@ namespace EsModbus.Core.Historian;
 /// </summary>
 public sealed class TrendBuffer(TimeSpan window, int maxSamplesPerTag)
 {
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Dictionary<TagKey, Queue<TagSample>> series = [];
 
     public int TagCount
@@ -5391,7 +5391,7 @@ public sealed class CsvHistorian(
 
     private readonly record struct LastWrite(double Value, TagQuality Quality, DateTimeOffset When);
 
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Dictionary<TagKey, LastWrite> lastWrites = [];
 
     private StreamWriter? writer;
@@ -5839,7 +5839,7 @@ public sealed class EngineHost : IDisposable
     private readonly IClock clock;
     private readonly EngineHostOptions options;
     private readonly List<ChannelHandle> channels = [];
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly HashSet<TagKey> pending = [];
 
     private DateTimeOffset lastFlush;
@@ -6869,7 +6869,7 @@ public readonly record struct LogEntry(
 /// <summary>Bounded ring, so an unattended overnight run cannot exhaust memory.</summary>
 public sealed class LogSink(int capacity, IClock clock)
 {
-    private readonly Lock gate = new();
+    private readonly object gate = new();
     private readonly Queue<LogEntry> entries = new();
 
     public event EventHandler<LogEntry>? Written;
