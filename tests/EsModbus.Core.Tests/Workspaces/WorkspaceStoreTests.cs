@@ -24,11 +24,12 @@ public sealed class WorkspaceStoreTests : IDisposable
                     PortName = "COM3",
                     BaudRate = 19200,
                     Parity = Parity.Even,
-                    DataBits = 8,
+                    DataBits = 7,
                     StopBits = StopBits.Two,
                 },
                 ResponseTimeoutMs = 800,
                 RetryCount = 2,
+                InterFrameDelayMsOverride = 15,
                 Devices =
                 [
                     new DeviceInstance
@@ -51,6 +52,20 @@ public sealed class WorkspaceStoreTests : IDisposable
                     },
                 ],
             },
+            new ChannelConfig
+            {
+                Id = "bus-2",
+                Serial = new SerialSettings
+                {
+                    PortName = "COM4",
+                    BaudRate = 9600,
+                    Parity = Parity.None,
+                    DataBits = 8,
+                    StopBits = StopBits.One,
+                },
+                Enabled = false,
+                Devices = [],
+            },
         ],
     };
 
@@ -70,22 +85,25 @@ public sealed class WorkspaceStoreTests : IDisposable
         Assert.Contains("\"SchemaVersion\"", jsonContent);
         Assert.Equal(1, loaded.SchemaVersion);
 
-        ChannelConfig channel = Assert.Single(loaded.Channels);
+        Assert.Equal(2, loaded.Channels.Count);
 
-        // Assert ChannelConfig properties
-        Assert.Equal("bus-1", channel.Id);
-        Assert.Equal("COM3", channel.Serial.PortName);
-        Assert.Equal(19200, channel.Serial.BaudRate);
-        Assert.Equal(Parity.Even, channel.Serial.Parity);
-        Assert.Equal(8, channel.Serial.DataBits);
-        Assert.Equal(StopBits.Two, channel.Serial.StopBits);
-        Assert.Equal(800, channel.ResponseTimeoutMs);
-        Assert.Equal(2, channel.RetryCount);
+        // Assert first channel and its devices
+        ChannelConfig channel1 = loaded.Channels[0];
+        Assert.Equal("bus-1", channel1.Id);
+        Assert.Equal("COM3", channel1.Serial.PortName);
+        Assert.Equal(19200, channel1.Serial.BaudRate);
+        Assert.Equal(Parity.Even, channel1.Serial.Parity);
+        Assert.Equal(7, channel1.Serial.DataBits);
+        Assert.Equal(StopBits.Two, channel1.Serial.StopBits);
+        Assert.Equal(800, channel1.ResponseTimeoutMs);
+        Assert.Equal(2, channel1.RetryCount);
+        Assert.Equal(15, channel1.InterFrameDelayMsOverride);
+        Assert.True(channel1.Enabled);
 
         // Assert both devices are persisted with correct values
-        Assert.Equal(2, channel.Devices.Count);
+        Assert.Equal(2, channel1.Devices.Count);
 
-        DeviceInstance device1 = channel.Devices[0];
+        DeviceInstance device1 = channel1.Devices[0];
         Assert.Equal("meter-1", device1.Id);
         Assert.Equal("Meter 1", device1.DisplayName);
         Assert.Equal("acme-meter", device1.ProfileId);
@@ -93,13 +111,25 @@ public sealed class WorkspaceStoreTests : IDisposable
         Assert.True(device1.Enabled);
         Assert.Equal(250, device1.PollIntervalOverridesMs["fast"]);
 
-        DeviceInstance device2 = channel.Devices[1];
+        DeviceInstance device2 = channel1.Devices[1];
         Assert.Equal("meter-2", device2.Id);
         Assert.Equal("Meter 2", device2.DisplayName);
         Assert.Equal("acme-meter", device2.ProfileId);
         Assert.Equal((byte)8, device2.SlaveId);
         Assert.False(device2.Enabled);
         Assert.Equal(5000, device2.PollIntervalOverridesMs["slow"]);
+
+        // Assert second channel with Enabled=false and no InterFrameDelayMsOverride
+        ChannelConfig channel2 = loaded.Channels[1];
+        Assert.Equal("bus-2", channel2.Id);
+        Assert.Equal("COM4", channel2.Serial.PortName);
+        Assert.Equal(9600, channel2.Serial.BaudRate);
+        Assert.Equal(Parity.None, channel2.Serial.Parity);
+        Assert.Equal(8, channel2.Serial.DataBits);
+        Assert.Equal(StopBits.One, channel2.Serial.StopBits);
+        Assert.False(channel2.Enabled);
+        Assert.Null(channel2.InterFrameDelayMsOverride);
+        Assert.Empty(channel2.Devices);
     }
 
     [Fact]
