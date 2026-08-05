@@ -20,6 +20,8 @@
             <Button Content="Export CSV" Command="{Binding ExportWideCsvCommand}" />
             <Separator />
             <Button Content="Profiles…" Command="{Binding OpenProfileEditorCommand}" />
+            <Button Content="Workspaces…" Command="{Binding OpenWorkspaceEditorCommand}" />
+            <Button Content="Settings…" Command="{Binding OpenSettingsCommand}" />
         </ToolBar>
 
         <Grid>

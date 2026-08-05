@@ -4,8 +4,7 @@
              xmlns:local="clr-namespace:EsModbus.App"
              xmlns:sys="clr-namespace:System;assembly=System.Runtime"
              xmlns:protocol="clr-namespace:EsModbus.Core.Protocol;assembly=EsModbus.Core"
-             xmlns:values="clr-namespace:EsModbus.Core.Values;assembly=EsModbus.Core"
-             StartupUri="MainWindow.xaml">
+             xmlns:values="clr-namespace:EsModbus.Core.Values;assembly=EsModbus.Core">
     <Application.Resources>
         <ObjectDataProvider x:Key="FunctionCodes" MethodName="GetValues"
                             ObjectType="{x:Type sys:Enum}">

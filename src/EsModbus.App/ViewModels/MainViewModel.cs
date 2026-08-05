@@ -174,6 +174,29 @@ public sealed partial class MainViewModel : ObservableObject
         new Views.ProfileEditorWindow { Owner = System.Windows.Application.Current.MainWindow }.ShowDialog();
 
     [RelayCommand]
+    public void OpenWorkspaceEditor()
+    {
+        new Views.WorkspaceEditorWindow
+        {
+            Owner = System.Windows.Application.Current.MainWindow,
+        }.ShowDialog();
+
+        WorkspaceNames.Clear();
+
+        foreach (string name in services.Workspaces.ListNames())
+        {
+            WorkspaceNames.Add(name);
+        }
+    }
+
+    [RelayCommand]
+    public void OpenSettings() =>
+        new Views.SettingsWindow
+        {
+            Owner = System.Windows.Application.Current.MainWindow,
+        }.ShowDialog();
+
+    [RelayCommand]
     public void ExportWideCsv()
     {
         if (services.Engine is null || services.CurrentWorkspace is null)

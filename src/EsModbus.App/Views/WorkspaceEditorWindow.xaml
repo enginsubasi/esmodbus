@@ -1,0 +1,69 @@
+<Window x:Class="EsModbus.App.Views.WorkspaceEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Workspaces" Height="620" Width="1000">
+    <DockPanel>
+        <ToolBar DockPanel.Dock="Top">
+            <ComboBox Width="180" ItemsSource="{Binding WorkspaceNames}"
+                      SelectedItem="{Binding SelectedWorkspaceName}" />
+            <Button Content="Open" Command="{Binding OpenCommand}" />
+            <Button Content="New" Command="{Binding NewWorkspaceCommand}" />
+            <Button Content="Save" Command="{Binding SaveCommand}" />
+            <Separator />
+            <Button Content="Add channel" Command="{Binding AddChannelCommand}" />
+            <Button Content="Remove channel" Command="{Binding RemoveChannelCommand}" />
+            <Button Content="Add device" Command="{Binding AddDeviceCommand}" />
+            <Button Content="Remove device" Command="{Binding RemoveDeviceCommand}" />
+            <Separator />
+            <Button Content="Refresh ports" Command="{Binding RefreshPortsCommand}" />
+        </ToolBar>
+
+        <StatusBar DockPanel.Dock="Bottom">
+            <TextBlock Text="{Binding StatusMessage}" />
+        </StatusBar>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <TextBox Grid.Row="0" Margin="6"
+                     Text="{Binding Current.Name, UpdateSourceTrigger=PropertyChanged}" />
+
+            <DataGrid Grid.Row="1" ItemsSource="{Binding Channels}"
+                      SelectedItem="{Binding SelectedChannel}" AutoGenerateColumns="False">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Id" Binding="{Binding Id}" Width="90" />
+                    <DataGridComboBoxColumn Header="Port"
+                        SelectedItemBinding="{Binding Serial.PortName}"
+                        ItemsSource="{Binding DataContext.AvailablePorts,
+                                      RelativeSource={RelativeSource AncestorType=Window}}"
+                        Width="90" />
+                    <DataGridTextColumn Header="Baud" Binding="{Binding Serial.BaudRate}" Width="80" />
+                    <DataGridTextColumn Header="Parity" Binding="{Binding Serial.Parity}" Width="70" />
+                    <DataGridTextColumn Header="Data bits" Binding="{Binding Serial.DataBits}" Width="70" />
+                    <DataGridTextColumn Header="Stop bits" Binding="{Binding Serial.StopBits}" Width="70" />
+                    <DataGridTextColumn Header="Timeout ms" Binding="{Binding ResponseTimeoutMs}" Width="90" />
+                    <DataGridTextColumn Header="Retries" Binding="{Binding RetryCount}" Width="60" />
+                    <DataGridCheckBoxColumn Header="Enabled" Binding="{Binding Enabled}" Width="60" />
+                </DataGrid.Columns>
+            </DataGrid>
+
+            <DataGrid Grid.Row="2" ItemsSource="{Binding Devices}"
+                      SelectedItem="{Binding SelectedDevice}" AutoGenerateColumns="False">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Name" Binding="{Binding DisplayName}" Width="160" />
+                    <DataGridTextColumn Header="Slave id" Binding="{Binding SlaveId}" Width="70" />
+                    <DataGridComboBoxColumn Header="Profile"
+                        SelectedItemBinding="{Binding ProfileId}"
+                        ItemsSource="{Binding DataContext.ProfileIds,
+                                      RelativeSource={RelativeSource AncestorType=Window}}"
+                        Width="180" />
+                    <DataGridCheckBoxColumn Header="Enabled" Binding="{Binding Enabled}" Width="60" />
+                </DataGrid.Columns>
+            </DataGrid>
+        </Grid>
+    </DockPanel>
+</Window>

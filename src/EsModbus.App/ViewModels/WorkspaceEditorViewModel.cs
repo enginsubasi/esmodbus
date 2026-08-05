@@ -1,0 +1,242 @@
+using System.Collections.ObjectModel;
+using System.IO.Ports;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using EsModbus.Core.Profiles;
+using EsModbus.Core.Transport;
+using EsModbus.Core.Workspaces;
+
+namespace EsModbus.App.ViewModels;
+
+public sealed partial class WorkspaceEditorViewModel : ObservableObject
+{
+    private readonly WorkspaceStore store;
+    private readonly ProfileStore profiles;
+
+    [ObservableProperty]
+    private Workspace? current;
+
+    [ObservableProperty]
+    private ChannelConfig? selectedChannel;
+
+    [ObservableProperty]
+    private DeviceInstance? selectedDevice;
+
+    [ObservableProperty]
+    private string? selectedWorkspaceName;
+
+    [ObservableProperty]
+    private string? statusMessage;
+
+    public WorkspaceEditorViewModel(WorkspaceStore store, ProfileStore profiles)
+    {
+        this.store = store;
+        this.profiles = profiles;
+
+        foreach (string name in store.ListNames())
+        {
+            WorkspaceNames.Add(name);
+        }
+
+        foreach (DeviceProfile profile in profiles.LoadAll())
+        {
+            ProfileIds.Add(profile.Id);
+        }
+
+        RefreshPorts();
+    }
+
+    public ObservableCollection<string> WorkspaceNames { get; } = [];
+
+    public ObservableCollection<ChannelConfig> Channels { get; } = [];
+
+    public ObservableCollection<DeviceInstance> Devices { get; } = [];
+
+    public ObservableCollection<string> ProfileIds { get; } = [];
+
+    public ObservableCollection<string> AvailablePorts { get; } = [];
+
+    partial void OnSelectedChannelChanged(ChannelConfig? value)
+    {
+        Devices.Clear();
+
+        if (value is null)
+        {
+            return;
+        }
+
+        foreach (DeviceInstance device in value.Devices)
+        {
+            Devices.Add(device);
+        }
+    }
+
+    [RelayCommand]
+    public void RefreshPorts()
+    {
+        AvailablePorts.Clear();
+
+        foreach (string port in SerialPort.GetPortNames().OrderBy(name => name))
+        {
+            AvailablePorts.Add(port);
+        }
+    }
+
+    [RelayCommand]
+    public void NewWorkspace()
+    {
+        Current = new Workspace { Name = $"workspace-{DateTime.Now:yyyyMMdd-HHmm}" };
+        Channels.Clear();
+        Devices.Clear();
+        StatusMessage = "New workspace created. Add a channel, then Save.";
+    }
+
+    [RelayCommand]
+    public void Open()
+    {
+        if (SelectedWorkspaceName is null)
+        {
+            return;
+        }
+
+        Current = store.Load(SelectedWorkspaceName);
+        Channels.Clear();
+        Devices.Clear();
+
+        foreach (ChannelConfig channel in Current.Channels)
+        {
+            Channels.Add(channel);
+        }
+
+        StatusMessage = $"Opened '{Current.Name}'.";
+    }
+
+    [RelayCommand]
+    public void AddChannel()
+    {
+        if (Current is null)
+        {
+            return;
+        }
+
+        var channel = new ChannelConfig
+        {
+            Id = $"bus-{Channels.Count + 1}",
+            Serial = new SerialSettings
+            {
+                PortName = AvailablePorts.FirstOrDefault() ?? "COM1",
+            },
+        };
+
+        Channels.Add(channel);
+        SelectedChannel = channel;
+    }
+
+    [RelayCommand]
+    public void RemoveChannel()
+    {
+        if (SelectedChannel is not null)
+        {
+            Channels.Remove(SelectedChannel);
+            SelectedChannel = null;
+        }
+    }
+
+    [RelayCommand]
+    public void AddDevice()
+    {
+        if (SelectedChannel is null)
+        {
+            StatusMessage = "Select a channel first.";
+            return;
+        }
+
+        Devices.Add(new DeviceInstance
+        {
+            Id = $"device-{Guid.NewGuid().ToString("N")[..6]}",
+            DisplayName = $"Device {Devices.Count + 1}",
+            ProfileId = ProfileIds.FirstOrDefault() ?? string.Empty,
+            SlaveId = (byte)Math.Min(247, Devices.Count + 1),
+        });
+    }
+
+    [RelayCommand]
+    public void RemoveDevice()
+    {
+        if (SelectedDevice is not null)
+        {
+            Devices.Remove(SelectedDevice);
+        }
+    }
+
+    [RelayCommand]
+    public void Save()
+    {
+        if (Current is null)
+        {
+            return;
+        }
+
+        if (SelectedChannel is not null)
+        {
+            SelectedChannel.Devices = [.. Devices];
+        }
+
+        Current.Channels = [.. Channels];
+
+        if (Validate(Current) is string problem)
+        {
+            StatusMessage = problem;
+            return;
+        }
+
+        store.Save(Current);
+
+        if (!WorkspaceNames.Contains(Current.Name))
+        {
+            WorkspaceNames.Add(Current.Name);
+        }
+
+        StatusMessage = $"Saved '{Current.Name}'.";
+    }
+
+    private string? Validate(Workspace workspace)
+    {
+        if (string.IsNullOrWhiteSpace(workspace.Name))
+        {
+            return "Workspace name is required.";
+        }
+
+        // OrdinalIgnoreCase, not the default comparer: one profile, one notion of
+        // name equality (Tasks 22 and 23 both hit defects where two code paths
+        // compared names with different comparers, so one operation reported
+        // success while guaranteeing the next would fail). A workspace referencing
+        // 'Acme-Meter' against a profile with id 'acme-meter' must not be rejected
+        // as missing.
+        HashSet<string> knownProfiles = new(ProfileIds, StringComparer.OrdinalIgnoreCase);
+
+        foreach (ChannelConfig channel in workspace.Channels)
+        {
+            IEnumerable<byte> duplicates = channel.Devices
+                .GroupBy(device => device.SlaveId)
+                .Where(group => group.Count() > 1)
+                .Select(group => group.Key);
+
+            if (duplicates.FirstOrDefault() is byte slaveId and > 0)
+            {
+                return $"Channel '{channel.Id}' has two devices at slave id {slaveId}.";
+            }
+
+            foreach (DeviceInstance device in channel.Devices)
+            {
+                if (!knownProfiles.Contains(device.ProfileId))
+                {
+                    return $"Device '{device.DisplayName}' names profile " +
+                        $"'{device.ProfileId}', which does not exist.";
+                }
+            }
+        }
+
+        return null;
+    }
+}
