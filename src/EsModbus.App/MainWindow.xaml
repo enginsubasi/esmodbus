@@ -36,8 +36,8 @@
                         <HierarchicalDataTemplate.ItemTemplate>
                             <DataTemplate>
                                 <TextBlock>
-                                    <Run Text="{Binding DisplayName}" />
-                                    <Run Text="{Binding SlaveId, StringFormat=' (id {0})'}"
+                                    <Run Text="{Binding DisplayName, Mode=OneWay}" />
+                                    <Run Text="{Binding SlaveId, Mode=OneWay, StringFormat=' (id {0})'}"
                                          Foreground="Gray" />
                                 </TextBlock>
                             </DataTemplate>
