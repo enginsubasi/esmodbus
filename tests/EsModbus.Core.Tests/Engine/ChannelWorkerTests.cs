@@ -1014,8 +1014,39 @@ public class ChannelWorkerTests
         var harness = new Harness();
         using ChannelWorker worker = harness.Create(config);
 
+        // tagKeys.AddRange(keys) (ChannelWorker.BuildSchedule) runs
+        // unconditionally, completely independent of what groups[key] = ...
+        // does right next to it - so both assertions below would still pass
+        // even if `groups` silently merged the two devices into one entry.
+        // This is exactly why the previous version of this test, which
+        // checked only these two lines, could not fail no matter how the
+        // composite key's case-folding was implemented.
         Assert.Contains(new TagKey("Meter1", "voltage"), worker.TagKeys);
         Assert.Contains(new TagKey("meter1", "voltage"), worker.TagKeys);
+
+        // Driving actual polling is what tells the devices apart. If the
+        // composite key folded its whole string case-insensitively (including
+        // device.Id) instead of only its poll-group-name half, "Meter1|DEFAULT"
+        // and "meter1|DEFAULT" collide: the second Register() call overwrites
+        // the first in `groups`, and every lookup for either due key resolves
+        // to the SAME ScheduledGroup - the one built from whichever device was
+        // registered last. Device "Meter1" (slave id 1) would then never reach
+        // the wire at all, no matter how many times the schedule fires.
+        //
+        // No scripted responses are needed to observe this: Write() happens
+        // unconditionally before the response is even read (see
+        // ModbusRtuClient.Transact), so the failure shows up as a missing
+        // slave id in Written regardless of read outcome - both requests here
+        // are left to time out (no response enqueued) purely to keep the test
+        // from depending on which physical order the two due keys happen to
+        // be processed in.
+        worker.RunOnce(); // connects
+        worker.RunOnce(); // both devices are due immediately on registration
+
+        List<byte> slaveIdsWritten = [.. harness.Transports[0].Written.Select(frame => frame[0])];
+
+        Assert.Contains((byte)1, slaveIdsWritten);
+        Assert.Contains((byte)2, slaveIdsWritten);
     }
 
     // --- Fix round 5: inter-frame silence must follow every transaction outcome ---

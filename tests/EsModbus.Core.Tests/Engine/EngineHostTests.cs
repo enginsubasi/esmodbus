@@ -151,6 +151,29 @@ public class EngineHostTests
         Assert.Equal(TagQuality.Stale, sample.Quality);
     }
 
+    [Fact]
+    public void PumpPrunesTrendSamplesForATagThatHasStoppedUpdating()
+    {
+        // EngineHostOptions.TrendWindow defaults to 60 minutes.
+        using EngineHost host = CreateHost(Workspace(), out _, out FakeClock clock);
+        host.Cache.Update(Key, new TagSample(1, null, TagQuality.Good, clock.UtcNow));
+
+        // Flush the pending batch immediately, exactly as the UI's timer would
+        // within its 100 ms UiFlushInterval - this empties `pending`, so the
+        // second PumpNotifications call below (simulating a tag that never
+        // updates again) takes the early-return path guarded by
+        // `pending.Count == 0`. Trend.Prune must not be gated behind that same
+        // check, or an idle tag's old samples are never aged out.
+        clock.Advance(TimeSpan.FromMilliseconds(150));
+        host.PumpNotifications();
+        Assert.Single(host.Trend.GetSeries(Key));
+
+        clock.Advance(TimeSpan.FromMinutes(61));
+        host.PumpNotifications();
+
+        Assert.Empty(host.Trend.GetSeries(Key));
+    }
+
     private static EngineHost CreateHost(
         Workspace workspace,
         out RecordingHistorian historian,
