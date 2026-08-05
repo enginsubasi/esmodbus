@@ -56,6 +56,24 @@ public sealed partial class WorkspaceEditorViewModel : ObservableObject
 
     public ObservableCollection<string> AvailablePorts { get; } = [];
 
+    /// <summary>
+    /// Writes the flat <see cref="Devices"/> collection back into the channel being
+    /// navigated away from, before <see cref="OnSelectedChannelChanged"/> clears and
+    /// repopulates it for the incoming channel. Without this, any Add or Remove on a
+    /// channel's devices is silently discarded the moment the user selects a
+    /// different channel (property edits to existing devices survive by shared
+    /// reference, but the Add/Remove itself was never written into the old channel's
+    /// own <see cref="ChannelConfig.Devices"/> list) - data loss in the ordinary
+    /// multi-channel workflow this editor exists to support.
+    /// </summary>
+    partial void OnSelectedChannelChanging(ChannelConfig? oldValue, ChannelConfig? newValue)
+    {
+        if (oldValue is not null)
+        {
+            oldValue.Devices = [.. Devices];
+        }
+    }
+
     partial void OnSelectedChannelChanged(ChannelConfig? value)
     {
         Devices.Clear();
@@ -217,14 +235,22 @@ public sealed partial class WorkspaceEditorViewModel : ObservableObject
 
         foreach (ChannelConfig channel in workspace.Channels)
         {
-            IEnumerable<byte> duplicates = channel.Devices
-                .GroupBy(device => device.SlaveId)
-                .Where(group => group.Count() > 1)
-                .Select(group => group.Key);
+            // Test whether a duplicate exists rather than inferring it from the
+            // value: FirstOrDefault() on an empty sequence also yields 0 (byte's
+            // default), so "no duplicates" and "duplicates at slave id 0" were
+            // indistinguishable, and a `> 0` filter discarded the real case - two
+            // devices both at slave id 0 saved without complaint.
+            List<byte> duplicates =
+            [
+                .. channel.Devices
+                    .GroupBy(device => device.SlaveId)
+                    .Where(group => group.Count() > 1)
+                    .Select(group => group.Key),
+            ];
 
-            if (duplicates.FirstOrDefault() is byte slaveId and > 0)
+            if (duplicates.Count > 0)
             {
-                return $"Channel '{channel.Id}' has two devices at slave id {slaveId}.";
+                return $"Channel '{channel.Id}' has two devices at slave id {duplicates[0]}.";
             }
 
             foreach (DeviceInstance device in channel.Devices)

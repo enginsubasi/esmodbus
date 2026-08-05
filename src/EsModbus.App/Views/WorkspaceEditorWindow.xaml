@@ -36,11 +36,34 @@
                       SelectedItem="{Binding SelectedChannel}" AutoGenerateColumns="False">
                 <DataGrid.Columns>
                     <DataGridTextColumn Header="Id" Binding="{Binding Id}" Width="90" />
-                    <DataGridComboBoxColumn Header="Port"
-                        SelectedItemBinding="{Binding Serial.PortName}"
-                        ItemsSource="{Binding DataContext.AvailablePorts,
-                                      RelativeSource={RelativeSource AncestorType=Window}}"
-                        Width="90" />
+                    <!--
+                        DataGridComboBoxColumn.ItemsSource cannot resolve a
+                        RelativeSource=AncestorType=Window binding: DataGridColumn
+                        derives from DependencyObject, not FrameworkElement, so
+                        columns are never in the visual tree and there is no
+                        ancestor chain to walk (the same class of runtime-only XAML
+                        failure as Task 20's Run.Text bug). SelectedItemBinding
+                        still displays the current value even though the dropdown
+                        is empty, which is what makes this easy to miss. Using a
+                        DataGridTemplateColumn instead puts a real ComboBox in the
+                        visual tree for its RelativeSource lookup to resolve
+                        through.
+                    -->
+                    <DataGridTemplateColumn Header="Port" Width="90">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Serial.PortName}" />
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                        <DataGridTemplateColumn.CellEditingTemplate>
+                            <DataTemplate>
+                                <ComboBox
+                                    ItemsSource="{Binding DataContext.AvailablePorts,
+                                                  RelativeSource={RelativeSource AncestorType=Window}}"
+                                    SelectedItem="{Binding Serial.PortName, UpdateSourceTrigger=PropertyChanged}" />
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellEditingTemplate>
+                    </DataGridTemplateColumn>
                     <DataGridTextColumn Header="Baud" Binding="{Binding Serial.BaudRate}" Width="80" />
                     <DataGridTextColumn Header="Parity" Binding="{Binding Serial.Parity}" Width="70" />
                     <DataGridTextColumn Header="Data bits" Binding="{Binding Serial.DataBits}" Width="70" />
@@ -56,11 +79,22 @@
                 <DataGrid.Columns>
                     <DataGridTextColumn Header="Name" Binding="{Binding DisplayName}" Width="160" />
                     <DataGridTextColumn Header="Slave id" Binding="{Binding SlaveId}" Width="70" />
-                    <DataGridComboBoxColumn Header="Profile"
-                        SelectedItemBinding="{Binding ProfileId}"
-                        ItemsSource="{Binding DataContext.ProfileIds,
-                                      RelativeSource={RelativeSource AncestorType=Window}}"
-                        Width="180" />
+                    <!-- See the Port column above for why this is a DataGridTemplateColumn. -->
+                    <DataGridTemplateColumn Header="Profile" Width="180">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding ProfileId}" />
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                        <DataGridTemplateColumn.CellEditingTemplate>
+                            <DataTemplate>
+                                <ComboBox
+                                    ItemsSource="{Binding DataContext.ProfileIds,
+                                                  RelativeSource={RelativeSource AncestorType=Window}}"
+                                    SelectedItem="{Binding ProfileId, UpdateSourceTrigger=PropertyChanged}" />
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellEditingTemplate>
+                    </DataGridTemplateColumn>
                     <DataGridCheckBoxColumn Header="Enabled" Binding="{Binding Enabled}" Width="60" />
                 </DataGrid.Columns>
             </DataGrid>
