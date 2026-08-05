@@ -24,6 +24,10 @@
             <Button Content="Settings…" Command="{Binding OpenSettingsCommand}" />
         </ToolBar>
 
+        <StatusBar DockPanel.Dock="Bottom">
+            <TextBlock Text="{Binding StatusMessage}" />
+        </StatusBar>
+
         <Grid>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="260" />

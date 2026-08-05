@@ -140,11 +140,19 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
         }
 
         // Imported tags may name poll groups the profile does not have yet. Same
-        // equality rule as above, for the same reason.
+        // equality rule as above, for the same reason - including Distinct(): an
+        // ordinal Distinct() paired with a case-insensitive groups.Contains() check
+        // is exactly the mismatch this rule exists to prevent. groups itself is
+        // never updated inside this loop, so an ordinal Distinct() previously let a
+        // CSV naming both "Fast" and "fast" add TWO new PollGroupDefinitions here,
+        // neither one caught by the other's presence.
         HashSet<string> groups = new(
             PollGroups.Select(group => group.Name), StringComparer.OrdinalIgnoreCase);
 
-        foreach (string missing in Tags.Select(tag => tag.PollGroup).Distinct().Where(g => !groups.Contains(g)))
+        foreach (string missing in Tags
+            .Select(tag => tag.PollGroup)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(g => !groups.Contains(g)))
         {
             PollGroups.Add(new PollGroupDefinition { Name = missing, IntervalMs = 1000 });
         }
@@ -235,6 +243,23 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
             return $"Tag name '{duplicate}' is used more than once.";
         }
 
+        // Without this, a CSV import that lands two case-variant poll group names
+        // (e.g. "Fast" and "fast") on the same profile saves cleanly: nothing else
+        // in this validator, or in PollGroupBuilder/ChannelWorker's now
+        // case-insensitive matching, ever notices two names that fold to the same
+        // key. Left alone, ChannelWorker's schedule-key normalization collapses
+        // them into one entry at run time rather than erroring - correct, but
+        // silent - so this is caught here instead, at the point the profile author
+        // can actually fix it.
+        string? duplicateGroup = profile.PollGroups
+            .GroupBy(group => group.Name, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Count() > 1)?.Key;
+
+        if (duplicateGroup is not null)
+        {
+            return $"Poll group name '{duplicateGroup}' is used more than once.";
+        }
+
         HashSet<string> groups = new(
             profile.PollGroups.Select(group => group.Name), StringComparer.OrdinalIgnoreCase);
 
@@ -243,6 +268,17 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
             if (!groups.Contains(tag.PollGroup))
             {
                 return $"Tag '{tag.Name}' names poll group '{tag.PollGroup}', which does not exist.";
+            }
+
+            // TagLayout gives a String tag (0+1)/2 = 0 registers when StringLength
+            // is unset, and the editor grid had no column to set it from - so every
+            // String tag created here decoded as TagValueDecoder's confident lie:
+            // quality Good, value "", forever, with nothing on the wire to say why.
+            // The CSV importer already maps StringLength; this brings the editor's
+            // own save path in line with it.
+            if (tag.DataType == ModbusDataType.String && tag.StringLength <= 0)
+            {
+                return $"Tag '{tag.Name}' is a String but has no String length set.";
             }
 
             // The same rule PollGroupBuilder enforces on the bus, caught where it is fixable.

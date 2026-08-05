@@ -51,6 +51,9 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private bool isRunning;
 
+    [ObservableProperty]
+    private string? statusMessage;
+
     public MainViewModel(AppServices services)
     {
         this.services = services;
@@ -107,7 +110,35 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         Stop();
-        services.OpenWorkspace(SelectedWorkspaceName);
+
+        bool opened = services.OpenWorkspace(SelectedWorkspaceName);
+
+        // Every warning - a corrupt profile file, a duplicate profile id, or (when
+        // opening failed outright) the single reason why - must be visible
+        // somewhere the technician will actually see it, not just recorded and
+        // dropped. The Log tab is that place; StatusMessage below points at it.
+        foreach (string warning in services.LastOpenWarnings)
+        {
+            Log.Write(LogLevel.Warning, "Startup", warning);
+        }
+
+        if (!opened)
+        {
+            // Leave nothing from a previous, successfully-opened workspace on
+            // screen behind a failed re-open attempt.
+            Channels.Clear();
+            Tags.Clear();
+            rows.Clear();
+            Health.Reset();
+            Trend = null;
+            OnPropertyChanged(nameof(Trend));
+
+            StatusMessage = services.LastOpenWarnings.Count > 0
+                ? services.LastOpenWarnings[^1]
+                : $"Could not open workspace '{SelectedWorkspaceName}'.";
+            return;
+        }
+
         BuildTree();
         BuildRows();
 
@@ -146,6 +177,10 @@ public sealed partial class MainViewModel : ObservableObject
                 uiDispatcher.BeginInvoke(() => node.State = e.State);
             };
         }
+
+        StatusMessage = services.LastOpenWarnings.Count > 0
+            ? $"Opened '{SelectedWorkspaceName}' with {services.LastOpenWarnings.Count} warning(s) - see Log."
+            : $"Opened '{SelectedWorkspaceName}'.";
     }
 
     [RelayCommand]
@@ -235,14 +270,19 @@ public sealed partial class MainViewModel : ObservableObject
         Tags.Clear();
         rows.Clear();
 
-        Dictionary<string, DeviceProfile> profiles =
-            services.Profiles.LoadAll().ToDictionary(profile => profile.Id);
-
+        // Reuses services.CurrentProfiles (already indexed case-insensitively by id
+        // when the workspace was opened) instead of loading profiles from disk a
+        // second time: the second load used to run its own separate
+        // ToDictionary(p => p.Id) with no duplicate guard and no case-insensitivity,
+        // so a device naming profile id 'Acme-Meter' against a profile actually
+        // saved as 'acme-meter' passed the engine's lookup but still silently
+        // vanished from this grid, and a copied profile file threw here even after
+        // OpenWorkspace had already been made to tolerate it.
         foreach (ChannelConfig config in services.CurrentWorkspace!.Channels)
         {
             foreach (DeviceInstance device in config.Devices.Where(d => d.Enabled))
             {
-                if (!profiles.TryGetValue(device.ProfileId, out DeviceProfile? profile))
+                if (!services.CurrentProfiles.TryGetValue(device.ProfileId, out DeviceProfile? profile))
                 {
                     continue;
                 }

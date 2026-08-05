@@ -65,6 +65,7 @@
                             SelectedItemBinding="{Binding WordOrder}"
                             ItemsSource="{Binding Source={StaticResource WordOrders}}" Width="110" />
                         <DataGridTextColumn Header="Bit" Binding="{Binding BitIndex}" Width="50" />
+                        <DataGridTextColumn Header="String length" Binding="{Binding StringLength}" Width="90" />
                         <DataGridTextColumn Header="Scale" Binding="{Binding Scale}" Width="70" />
                         <DataGridTextColumn Header="Offset" Binding="{Binding Offset}" Width="70" />
                         <DataGridComboBoxColumn Header="Access"
