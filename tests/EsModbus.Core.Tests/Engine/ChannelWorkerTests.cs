@@ -772,4 +772,158 @@ public class ChannelWorkerTests
         Assert.False(disposedBeforeStop, "A non-transport fault must not dispose an otherwise-healthy port.");
         Assert.True(openBeforeStop, "The port must remain open until Stop() closes it normally.");
     }
+
+    // --- Fix round 3: no path back to Connected after a non-transport fault ---
+    //
+    // Round 2's narrowed catch (previous section) correctly stopped tearing down
+    // a healthy port over a non-transport bug, but that also removed the only
+    // thing that ever reported the channel as working again: TryConnect() is the
+    // sole place that sets Connected, and RunOnce() only calls it while the
+    // transport is null or closed - which it now never is on this path. Result:
+    // one decode fault and the UI shows Disconnected forever while the channel
+    // keeps polling and updating tags correctly behind that lie. Fixed in
+    // PollGroup(): a fully successful poll group, on a transport that must still
+    // be open to have gotten this far, is conclusive proof the channel is
+    // working, so it reports Connected if the state was Disconnected.
+    //
+    // Related and fixed alongside it: the generic fault path bypasses PollGroup's
+    // own ReportSuccess/ReportFailure bookkeeping entirely (the exception
+    // propagates out of ExecuteWithRetries before ever reaching it), so a
+    // persistent non-transport fault previously retried at full poll cadence
+    // forever rather than backing off like every other kind of failure. RunOnce()
+    // now reports the failure to the scheduler before letting the exception
+    // continue to Start()'s loop, which still owns the state transition.
+
+    private sealed class FaultsOnceThenSucceedsTransport(FakeSerialTransport inner) : ISerialTransport
+    {
+        private int readCalls;
+
+        public bool IsOpen => inner.IsOpen;
+
+        public int DisposeCount { get; private set; }
+
+        public void Open() => inner.Open();
+
+        public void Close() => inner.Close();
+
+        public void DiscardBuffers() => inner.DiscardBuffers();
+
+        public void Write(byte[] data) => inner.Write(data);
+
+        public int Read(byte[] buffer, int offset, int count, TimeSpan timeout)
+        {
+            readCalls++;
+
+            if (readCalls == 1)
+            {
+                throw new InvalidOperationException("Simulated one-off non-transport bug.");
+            }
+
+            return inner.Read(buffer, offset, count, timeout);
+        }
+
+        public void Dispose()
+        {
+            DisposeCount++;
+            inner.Dispose();
+        }
+    }
+
+    [Fact]
+    public void AChannelRecoversToConnectedOnceAPollSucceedsAfterANonTransportFault()
+    {
+        var harness = new Harness();
+        var inner = new FakeSerialTransport();
+        inner.EnqueueResponse(GoodResponse());
+        var transport = new FaultsOnceThenSucceedsTransport(inner);
+
+        using ManualResetEventSlim connectedOnce = new(initialState: false);
+        using ManualResetEventSlim disconnectedOnce = new(initialState: false);
+        using ManualResetEventSlim reconnectedOnce = new(initialState: false);
+        int connectedCount = 0;
+        int disposeCountAtRecovery = -1;
+
+        using ChannelWorker worker = new(
+            Config(),
+            new Dictionary<string, DeviceProfile> { ["p"] = Profile() },
+            () => transport,
+            harness.Cache,
+            harness.Stats,
+            harness.Clock,
+            sleep: _ => { });
+
+        worker.StateChanged += (_, e) =>
+        {
+            switch (e.State)
+            {
+                case ChannelState.Connected when Interlocked.Increment(ref connectedCount) == 1:
+                    connectedOnce.Set();
+                    break;
+                case ChannelState.Connected:
+                    // Snapshotted on the worker thread itself, before signalling the
+                    // test thread, for the same happens-before reason documented on
+                    // the test above.
+                    disposeCountAtRecovery = transport.DisposeCount;
+                    reconnectedOnce.Set();
+                    break;
+                case ChannelState.Disconnected:
+                    disconnectedOnce.Set();
+                    break;
+            }
+        };
+
+        worker.Start();
+
+        Assert.True(connectedOnce.Wait(TimeSpan.FromSeconds(2)), "Never connected initially.");
+        Assert.True(disconnectedOnce.Wait(TimeSpan.FromSeconds(2)), "Never disconnected after the fault.");
+
+        // The poll group's 1000ms interval doubled to 2000ms when RunOnce()
+        // reported the fault as a failure (the related back-off fix below).
+        // Advance the clock so the next attempt - now scripted to succeed -
+        // becomes due.
+        harness.Clock.Advance(TimeSpan.FromSeconds(2));
+
+        bool recovered = reconnectedOnce.Wait(TimeSpan.FromSeconds(2));
+
+        // Read State before Stop(), which always ends by transitioning to
+        // Stopped regardless of what happened before it - checking afterward
+        // would trivially see Stopped no matter what this fix does.
+        ChannelState stateAtRecovery = worker.State;
+        worker.Stop();
+
+        Assert.True(recovered, "Never returned to Connected after a subsequent poll succeeded.");
+        Assert.Equal(ChannelState.Connected, stateAtRecovery);
+        Assert.Equal(0, disposeCountAtRecovery);
+    }
+
+    [Fact]
+    public void APersistentNonTransportFaultBacksOffThePollGroupInterval()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = new(
+            Config(),
+            new Dictionary<string, DeviceProfile> { ["p"] = Profile() },
+            () => new ThrowsOnReadTransport(),
+            harness.Cache,
+            harness.Stats,
+            harness.Clock,
+            sleep: _ => { });
+
+        worker.RunOnce(); // connects
+
+        Assert.Throws<InvalidOperationException>(() => worker.RunOnce());
+
+        // The poll group's 1000ms interval should have doubled to 2000ms on that
+        // failure, exactly like any other kind of poll failure. Too soon under
+        // the doubled interval: nothing is due, so no fault fires and no work
+        // happens at all.
+        harness.Clock.Advance(TimeSpan.FromMilliseconds(1999));
+        Assert.False(worker.RunOnce());
+
+        // Past the doubled interval: the group is due again and the same fault
+        // fires again, proving it was rescheduled at the backed-off interval
+        // rather than the plain 1000ms cadence.
+        harness.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.Throws<InvalidOperationException>(() => worker.RunOnce());
+    }
 }

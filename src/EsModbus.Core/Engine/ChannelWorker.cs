@@ -195,7 +195,28 @@ public sealed class ChannelWorker : IDisposable
                 continue;
             }
 
-            if (!PollGroup(key, group))
+            bool completed;
+
+            try
+            {
+                completed = PollGroup(key, group);
+            }
+            catch
+            {
+                // Anything reaching here is a non-transport fault: PollGroup /
+                // ExecuteWithRetries already handle IOException/ObjectDisposedException
+                // internally and return false rather than throwing, and TakeDue()
+                // already advanced this key's NextDue once regardless of outcome. Without
+                // this, a persistent fault (a decode bug, say) would retry this specific
+                // group at full poll cadence forever instead of backing off like every
+                // other kind of failure. State handling for the fault itself remains
+                // Start()'s loop's responsibility; this only adds the missing scheduling
+                // back-off before letting the exception continue on its way there.
+                scheduler.ReportFailure(key);
+                throw;
+            }
+
+            if (!completed)
             {
                 // The port vanished; abandon the rest of this tick.
                 return true;
@@ -313,6 +334,22 @@ public sealed class ChannelWorker : IDisposable
         if (allSucceeded)
         {
             scheduler.ReportSuccess(schedulerKey);
+
+            // A non-transport fault (a decode bug, say) sets Disconnected without
+            // closing the transport - see the catch in Start()'s loop - so that an
+            // otherwise-healthy port is not torn down over a bug that has nothing
+            // to do with it. But that leaves nothing to ever report the channel as
+            // working again: TryConnect() is the only other place that sets state,
+            // and it never runs while the transport is still open. A poll group
+            // that gets here has, by construction, just completed a fully
+            // successful transaction on the still-open transport, which is
+            // conclusive proof the channel is working - so report that. SetState
+            // is a no-op when already Connected, so this stays silent in the
+            // normal case and only fires on genuine recovery.
+            if (State == ChannelState.Disconnected)
+            {
+                SetState(ChannelState.Connected, null);
+            }
         }
         else
         {
