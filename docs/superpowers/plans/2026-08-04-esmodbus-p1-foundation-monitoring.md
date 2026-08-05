@@ -91,7 +91,6 @@ rm src/EsModbus.Core/Class1.cs
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 </Project>
 ```
@@ -6613,8 +6612,8 @@ public sealed class QualityBrushConverter : IValueConverter
                         <HierarchicalDataTemplate.ItemTemplate>
                             <DataTemplate>
                                 <TextBlock>
-                                    <Run Text="{Binding DisplayName}" />
-                                    <Run Text="{Binding SlaveId, StringFormat=' (id {0})'}"
+                                    <Run Text="{Binding DisplayName, Mode=OneWay}" />
+                                    <Run Text="{Binding SlaveId, Mode=OneWay, StringFormat=' (id {0})'}"
                                          Foreground="Gray" />
                                 </TextBlock>
                             </DataTemplate>
