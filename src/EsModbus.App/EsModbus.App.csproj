@@ -10,11 +10,22 @@
   </ItemGroup>
 
   <PropertyGroup>
+    <!-- LangVersion, Nullable and ImplicitUsings are set solution-wide by
+         Directory.Build.props; do not restate them here. -->
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+
+    <!--
+      ScottPlot.WPF 5.1.59 pulls in SkiaSharp.Views.WPF 3.119.0 transitively, which
+      publishes assets only for .NETFramework 4.6.1-4.8.1, not net8.0-windows. NuGet
+      restores it anyway via .NET Framework/`.NET (Core)` compatibility and it loads
+      and runs correctly under net8.0-windows in practice (exercised by the manual
+      Trend-tab checklist) - this only silences the resulting NU1701 restore
+      warning. Scoped to this project (the only one referencing ScottPlot.WPF), not
+      set solution-wide. Revisit if SkiaSharp.Views.WPF ships a net8.0 target.
+    -->
+    <NoWarn>NU1701</NoWarn>
   </PropertyGroup>
 
 </Project>
