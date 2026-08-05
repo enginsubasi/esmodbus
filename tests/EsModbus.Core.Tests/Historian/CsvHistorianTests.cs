@@ -168,6 +168,113 @@ public sealed class CsvHistorianTests : IDisposable
         Assert.Contains("230.5,4.2", lines[1]);
     }
 
+    [Fact]
+    public void RepeatedTextIsNotRewrittenButAChangedTextIsWritten()
+    {
+        var key = new TagKey("meter-1", "model");
+
+        using (CsvHistorian historian = Create())
+        {
+            historian.Record(key, new TagSample(double.NaN, "ACME", TagQuality.Good, At));
+            clock.Advance(TimeSpan.FromSeconds(1));
+            historian.Record(key, new TagSample(double.NaN, "ACME", TagQuality.Good, clock.UtcNow));
+            clock.Advance(TimeSpan.FromSeconds(1));
+            historian.Record(key, new TagSample(double.NaN, "ACME-2", TagQuality.Good, clock.UtcNow));
+            historian.Flush();
+        }
+
+        string[] lines = ReadLines();
+        Assert.Equal(3, lines.Length);
+        Assert.Contains("ACME-2", lines[2]);
+    }
+
+    [Fact]
+    public void ATextTagsQualityChangeIsWrittenEvenWhenTextIsUnchanged()
+    {
+        var key = new TagKey("meter-1", "model");
+
+        using (CsvHistorian historian = Create())
+        {
+            historian.Record(key, new TagSample(double.NaN, "ACME", TagQuality.Good, At));
+            clock.Advance(TimeSpan.FromSeconds(1));
+            historian.Record(key, new TagSample(double.NaN, "ACME", TagQuality.Bad, clock.UtcNow));
+            historian.Flush();
+        }
+
+        string[] lines = ReadLines();
+        Assert.Equal(3, lines.Length);
+        Assert.Contains("Bad", lines[2]);
+    }
+
+    [Fact]
+    public void ConsecutiveBadNaNSamplesAreNotRewrittenUntilTheHeartbeatElapses()
+    {
+        using (CsvHistorian historian = Create())
+        {
+            historian.Record(Key, TagSample.Bad(At));
+            clock.Advance(TimeSpan.FromSeconds(1));
+            historian.Record(Key, TagSample.Bad(clock.UtcNow));
+            clock.Advance(TimeSpan.FromMinutes(5));
+            historian.Record(Key, TagSample.Bad(clock.UtcNow));
+            historian.Flush();
+        }
+
+        // header + first write + heartbeat write. If the second (unchanged NaN)
+        // record were not deduplicated, this would be 4.
+        Assert.Equal(3, ReadLines().Length);
+    }
+
+    [Fact]
+    public void ATransitionBetweenNaNAndANumberIsAlwaysWritten()
+    {
+        using (CsvHistorian historian = Create())
+        {
+            historian.Record(Key, TagSample.Bad(At));
+            clock.Advance(TimeSpan.FromSeconds(1));
+            historian.Record(Key, new TagSample(230.5, null, TagQuality.Bad, clock.UtcNow));
+            clock.Advance(TimeSpan.FromSeconds(1));
+            historian.Record(Key, new TagSample(double.NaN, null, TagQuality.Bad, clock.UtcNow));
+            historian.Flush();
+        }
+
+        Assert.Equal(4, ReadLines().Length);
+    }
+
+    [Fact]
+    public void RecordAfterDisposeThrowsObjectDisposedException()
+    {
+        CsvHistorian historian = Create();
+        historian.Record(Key, Good(230.5, At));
+        historian.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => historian.Record(Key, Good(231.0, At)));
+    }
+
+    [Fact]
+    public void FlushAfterDisposeThrowsObjectDisposedException()
+    {
+        CsvHistorian historian = Create();
+        historian.Record(Key, Good(230.5, At));
+        historian.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => historian.Flush());
+    }
+
+    [Fact]
+    public void AValueContainingOnlyACarriageReturnIsQuoted()
+    {
+        using (CsvHistorian historian = Create())
+        {
+            historian.Record(
+                new TagKey("meter-1", "model"),
+                new TagSample(double.NaN, "AC\rME", TagQuality.Good, At));
+            historian.Flush();
+        }
+
+        string content = File.ReadAllText(Path.Combine(root, "site-a", "20260804.csv"));
+        Assert.Contains("\"AC\rME\"", content);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(root))

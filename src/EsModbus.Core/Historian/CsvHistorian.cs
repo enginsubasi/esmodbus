@@ -29,18 +29,21 @@ public sealed class CsvHistorian(
 {
     private const string Header = "timestamp,device,tag,value,quality";
 
-    private readonly record struct LastWrite(double Value, TagQuality Quality, DateTimeOffset When);
+    private readonly record struct LastWrite(double Value, string? Text, TagQuality Quality, DateTimeOffset When);
 
     private readonly object gate = new();
     private readonly Dictionary<TagKey, LastWrite> lastWrites = [];
 
     private StreamWriter? writer;
     private string? openDay;
+    private bool disposed;
 
     public void Record(TagKey key, TagSample sample)
     {
         lock (gate)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
+
             if (!ShouldWrite(key, sample))
             {
                 return;
@@ -60,7 +63,7 @@ public sealed class CsvHistorian(
             target.Write(sample.Quality);
             target.Write('\n');
 
-            lastWrites[key] = new LastWrite(sample.Value, sample.Quality, clock.UtcNow);
+            lastWrites[key] = new LastWrite(sample.Value, sample.Text, sample.Quality, clock.UtcNow);
         }
     }
 
@@ -68,6 +71,7 @@ public sealed class CsvHistorian(
     {
         lock (gate)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
             writer?.Flush();
         }
     }
@@ -76,10 +80,16 @@ public sealed class CsvHistorian(
     {
         lock (gate)
         {
+            if (disposed)
+            {
+                return;
+            }
+
             writer?.Flush();
             writer?.Dispose();
             writer = null;
             openDay = null;
+            disposed = true;
         }
     }
 
@@ -102,11 +112,20 @@ public sealed class CsvHistorian(
 
         if (sample.Text is not null)
         {
-            return true;
+            return sample.Text != previous.Text;
         }
 
         double change = Math.Abs(sample.Value - previous.Value);
-        return double.IsNaN(change) || change > options.Deadband;
+
+        if (double.IsNaN(change))
+        {
+            // Exactly one of the pair is NaN: a NaN<->number transition is always a
+            // change. Both NaN is unchanged so a continuously-Bad tag does not write
+            // on every poll during an outage.
+            return double.IsNaN(sample.Value) != double.IsNaN(previous.Value);
+        }
+
+        return change > options.Deadband;
     }
 
     private StreamWriter WriterFor(DateTimeOffset utcNow)
@@ -140,7 +159,7 @@ public sealed class CsvHistorian(
 
     internal static string Escape(string value)
     {
-        if (!value.Contains(',') && !value.Contains('"') && !value.Contains('\n'))
+        if (!value.Contains(',') && !value.Contains('"') && !value.Contains('\n') && !value.Contains('\r'))
         {
             return value;
         }
