@@ -1,0 +1,193 @@
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Windows.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using EsModbus.Core.Engine;
+using EsModbus.Core.Historian;
+using EsModbus.Core.Profiles;
+using EsModbus.Core.Values;
+using EsModbus.Core.Workspaces;
+
+namespace EsModbus.App.ViewModels;
+
+public sealed class DeviceNode(string id, string displayName, byte slaveId)
+{
+    public string Id { get; } = id;
+
+    public string DisplayName { get; } = displayName;
+
+    public byte SlaveId { get; } = slaveId;
+}
+
+public sealed partial class ChannelNode(string id) : ObservableObject
+{
+    [ObservableProperty]
+    private ChannelState state = ChannelState.Stopped;
+
+    public string Id { get; } = id;
+
+    public ObservableCollection<DeviceNode> Devices { get; } = [];
+}
+
+public sealed partial class MainViewModel : ObservableObject
+{
+    private readonly AppServices services;
+    private readonly Dictionary<TagKey, ObservableTag> rows = [];
+    private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
+
+    /// <summary>
+    /// Captured on the UI thread at construction. Resolving Dispatcher.CurrentDispatcher
+    /// inside a worker-thread callback would return that worker's dispatcher, so the
+    /// marshal would silently do nothing and the UI update would throw.
+    /// </summary>
+    private readonly Dispatcher uiDispatcher = Dispatcher.CurrentDispatcher;
+
+    [ObservableProperty]
+    private string? selectedWorkspaceName;
+
+    [ObservableProperty]
+    private bool isRunning;
+
+    public MainViewModel(AppServices services)
+    {
+        this.services = services;
+
+        foreach (string name in services.Workspaces.ListNames())
+        {
+            WorkspaceNames.Add(name);
+        }
+
+        SelectedWorkspaceName = services.Settings.Load().LastWorkspaceName;
+
+        timer.Tick += (_, _) => services.Engine?.PumpNotifications();
+    }
+
+    public ObservableCollection<string> WorkspaceNames { get; } = [];
+
+    public ObservableCollection<ChannelNode> Channels { get; } = [];
+
+    public ObservableCollection<ObservableTag> Tags { get; } = [];
+
+    [RelayCommand]
+    public void OpenWorkspace()
+    {
+        if (SelectedWorkspaceName is null)
+        {
+            return;
+        }
+
+        Stop();
+        services.OpenWorkspace(SelectedWorkspaceName);
+        BuildTree();
+        BuildRows();
+
+        services.Engine!.TagsChanged += OnTagsChanged;
+
+        foreach (ChannelHandle handle in services.Engine.Channels)
+        {
+            ChannelNode node = Channels.First(c => c.Id == handle.Id);
+
+            // BeginInvoke, not Invoke: Invoke would block the polling thread until
+            // the UI thread drains its queue.
+            handle.Worker.StateChanged += (_, e) =>
+                uiDispatcher.BeginInvoke(() => node.State = e.State);
+        }
+    }
+
+    [RelayCommand]
+    public void Start()
+    {
+        if (services.Engine is null)
+        {
+            return;
+        }
+
+        services.Engine.Start();
+        timer.Start();
+        IsRunning = true;
+    }
+
+    [RelayCommand]
+    public void Stop()
+    {
+        timer.Stop();
+        services.Engine?.Stop();
+        IsRunning = false;
+    }
+
+    [RelayCommand]
+    public void ExportWideCsv()
+    {
+        if (services.Engine is null || services.CurrentWorkspace is null)
+        {
+            return;
+        }
+
+        string path = Path.Combine(
+            services.Root,
+            "exports",
+            $"{services.CurrentWorkspace.Name}-{DateTime.Now:yyyyMMdd-HHmmss}.csv");
+
+        WideCsvExporter.Export(
+            path, services.Engine.Cache, rows.Keys, services.Clock.UtcNow);
+    }
+
+    private void BuildTree()
+    {
+        Channels.Clear();
+
+        foreach (ChannelConfig config in services.CurrentWorkspace!.Channels)
+        {
+            var node = new ChannelNode(config.Id);
+
+            foreach (DeviceInstance device in config.Devices)
+            {
+                node.Devices.Add(new DeviceNode(device.Id, device.DisplayName, device.SlaveId));
+            }
+
+            Channels.Add(node);
+        }
+    }
+
+    private void BuildRows()
+    {
+        Tags.Clear();
+        rows.Clear();
+
+        Dictionary<string, DeviceProfile> profiles =
+            services.Profiles.LoadAll().ToDictionary(profile => profile.Id);
+
+        foreach (ChannelConfig config in services.CurrentWorkspace!.Channels)
+        {
+            foreach (DeviceInstance device in config.Devices.Where(d => d.Enabled))
+            {
+                if (!profiles.TryGetValue(device.ProfileId, out DeviceProfile? profile))
+                {
+                    continue;
+                }
+
+                foreach (TagDefinition tag in profile.Tags)
+                {
+                    var key = new TagKey(device.Id, tag.Name);
+                    var row = new ObservableTag(key, device.DisplayName, tag.Name, tag.Unit);
+                    rows[key] = row;
+                    Tags.Add(row);
+                }
+            }
+        }
+    }
+
+    private void OnTagsChanged(object? sender, TagChangedEventArgs e)
+    {
+        // Only the rows in this batch are touched; the grid is never rebuilt.
+        foreach (TagKey key in e.Keys)
+        {
+            if (rows.TryGetValue(key, out ObservableTag? row)
+                && services.Engine!.Cache.TryGet(key, out TagSample sample))
+            {
+                row.Refresh(sample);
+            }
+        }
+    }
+}
