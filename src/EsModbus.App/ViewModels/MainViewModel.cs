@@ -3,9 +3,11 @@ using System.IO;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using EsModbus.Core.Diagnostics;
 using EsModbus.Core.Engine;
 using EsModbus.Core.Historian;
 using EsModbus.Core.Profiles;
+using EsModbus.Core.Time;
 using EsModbus.Core.Values;
 using EsModbus.Core.Workspaces;
 
@@ -60,7 +62,26 @@ public sealed partial class MainViewModel : ObservableObject
 
         SelectedWorkspaceName = services.Settings.Load().LastWorkspaceName;
 
-        timer.Tick += (_, _) => services.Engine?.PumpNotifications();
+        timer.Tick += (_, _) =>
+        {
+            services.Engine?.PumpNotifications();
+
+            if (services.Engine is not null)
+            {
+                Health.Refresh(services.Engine.Channels);
+            }
+        };
+
+        Log.Written += (_, entry) =>
+            uiDispatcher.BeginInvoke(() =>
+            {
+                LogEntries.Add(entry);
+
+                while (LogEntries.Count > 2000)
+                {
+                    LogEntries.RemoveAt(0);
+                }
+            });
     }
 
     public ObservableCollection<string> WorkspaceNames { get; } = [];
@@ -68,6 +89,14 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<ChannelNode> Channels { get; } = [];
 
     public ObservableCollection<ObservableTag> Tags { get; } = [];
+
+    public LogSink Log { get; } = new(2000, new SystemClock());
+
+    public ObservableCollection<LogEntry> LogEntries { get; } = [];
+
+    public TrendViewModel? Trend { get; private set; }
+
+    public ChannelHealthViewModel Health { get; } = new();
 
     [RelayCommand]
     public void OpenWorkspace()
@@ -82,6 +111,15 @@ public sealed partial class MainViewModel : ObservableObject
         BuildTree();
         BuildRows();
 
+        Trend = new TrendViewModel(services.Engine!.Trend);
+
+        foreach (TagKey key in rows.Keys)
+        {
+            Trend.AvailableTags.Add(key);
+        }
+
+        OnPropertyChanged(nameof(Trend));
+
         services.Engine!.TagsChanged += OnTagsChanged;
 
         foreach (ChannelHandle handle in services.Engine.Channels)
@@ -91,7 +129,16 @@ public sealed partial class MainViewModel : ObservableObject
             // BeginInvoke, not Invoke: Invoke would block the polling thread until
             // the UI thread drains its queue.
             handle.Worker.StateChanged += (_, e) =>
+            {
+                // Log from the worker thread: LogSink is thread-safe, and its Written
+                // handler does the marshalling once, in one place.
+                Log.Write(
+                    e.State == ChannelState.Disconnected ? LogLevel.Error : LogLevel.Info,
+                    handle.Id,
+                    e.Reason ?? e.State.ToString());
+
                 uiDispatcher.BeginInvoke(() => node.State = e.State);
+            };
         }
     }
 

@@ -10,4 +10,9 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = new MainViewModel(App.Services);
     }
+
+    private void OnTrendTagChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        (DataContext as ViewModels.MainViewModel)?.Trend?.RenderInto(TrendPlot);
+    }
 }
