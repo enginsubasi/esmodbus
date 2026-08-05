@@ -7221,7 +7221,11 @@ Run: `dotnet run --project src/EsModbus.App`
 Check each of these against the `demo` workspace from Task 20:
 1. All four tabs render: Live Values, Trend, Channel Health, Log.
 2. **Start** with the non-existent COM9 adds an `Error` line to the Log tab naming `bus-1`, and the window stays responsive.
-3. The Channel Health tab shows a `bus-1 / channel` row whose Timeout count climbs.
+3. The Channel Health tab shows a `bus-1 / channel` row. Note its counters stay at
+   zero against a non-existent port: `ChannelStats` counts *transaction* outcomes,
+   and a channel whose port never opens attempts no transactions. Counters only
+   move once a port opens and a request is actually sent. To see them climb, use
+   the working-port check in step 7 instead.
 4. The Trend tab's dropdown lists `meter-1/voltage`. Selecting it renders an empty plot without throwing.
 5. With a working port, the trend plot draws a line and the success rate rises above zero.
 
