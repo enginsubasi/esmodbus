@@ -57,7 +57,7 @@ public sealed partial class SettingsViewModel : ObservableObject
 
         if (StartWithWindows)
         {
-            AutostartRegistration.Enable(settings.LastWorkspaceName);
+            AutostartRegistration.Enable();
         }
         else
         {

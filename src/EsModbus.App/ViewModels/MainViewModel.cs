@@ -34,9 +34,18 @@ public sealed partial class ChannelNode(string id) : ObservableObject
 
 public sealed partial class MainViewModel : ObservableObject
 {
+    /// <summary>
+    /// Redraw cadence for the Trend tab. A ScottPlot redraw at the timer's own
+    /// 10 Hz tick would fight the render thread for nothing a person can
+    /// actually perceive; once a second is plenty for a live trend.
+    /// </summary>
+    private static readonly TimeSpan TrendRenderInterval = TimeSpan.FromSeconds(1);
+
     private readonly AppServices services;
     private readonly Dictionary<TagKey, ObservableTag> rows = [];
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
+
+    private DateTimeOffset lastTrendRender = DateTimeOffset.MinValue;
 
     /// <summary>
     /// Captured on the UI thread at construction. Resolving Dispatcher.CurrentDispatcher
@@ -73,6 +82,21 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 Health.Refresh(services.Engine.Channels);
             }
+
+            // Spec S7 calls this "live" trending: MainWindow used to redraw the
+            // chart only from the tag combo box's SelectionChanged, so it
+            // rendered once at selection and then froze until the user picked a
+            // tag again. Firing here too, throttled to roughly once a second,
+            // keeps it live without asking ScottPlot to redraw at this timer's
+            // full 10 Hz. Skipped entirely with nothing selected, so an idle
+            // Trend tab costs nothing.
+            DateTimeOffset nowUtc = services.Clock.UtcNow;
+
+            if (Trend?.SelectedTag is not null && nowUtc - lastTrendRender >= TrendRenderInterval)
+            {
+                lastTrendRender = nowUtc;
+                TrendRefreshRequested?.Invoke(this, EventArgs.Empty);
+            }
         };
 
         Log.Written += (_, entry) =>
@@ -86,6 +110,15 @@ public sealed partial class MainViewModel : ObservableObject
                 }
             });
     }
+
+    /// <summary>
+    /// Raised on the UI thread by the polling timer, throttled to about once a
+    /// second, whenever the Trend tab has something selected worth redrawing.
+    /// MainWindow owns the actual <c>WpfPlot</c> control (WPF stays out of this
+    /// ViewModel by design, matching how <see cref="MainWindow.OnTrendTagChanged"/>
+    /// already calls <see cref="TrendViewModel.RenderInto"/> from the view side).
+    /// </summary>
+    public event EventHandler? TrendRefreshRequested;
 
     public ObservableCollection<string> WorkspaceNames { get; } = [];
 

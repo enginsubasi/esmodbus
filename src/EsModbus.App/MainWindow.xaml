@@ -84,7 +84,7 @@
                     </DataGrid>
                 </TabItem>
 
-                <TabItem Header="Trend">
+                <TabItem x:Name="TrendTab" Header="Trend">
                     <DockPanel>
                         <ComboBox DockPanel.Dock="Top" Margin="4"
                                   ItemsSource="{Binding Trend.AvailableTags}"
