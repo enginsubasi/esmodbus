@@ -2267,3 +2267,191 @@ git commit -m "feat: record every write attempt in a daily audit CSV"
 ```
 
 ---
+
+### Task 8: Write execution — policy, read-back, `WriteOnly`, bit writes
+
+**Files:**
+- Modify: `src/EsModbus.Core/Engine/ChannelWorker.cs` (replace `ExecuteWrite`)
+- Test: `tests/EsModbus.Core.Tests/Engine/ChannelWorkerWriteExecutionTests.cs`
+
+**Interfaces:**
+- Consumes: `WritePolicy.Check`, `TagValueEncoder`, `IAuditLog`, `AuditEntry`, `TagCache`, `ModbusRtuClient` write and read methods.
+- Produces: `ChannelWorker` constructor gains a trailing `IAuditLog auditLog` parameter and a `string user` parameter (default `Environment.UserName`, injected so tests are deterministic).
+
+This is the semantic heart of Phase 2. `ExecuteWrite` becomes:
+
+1. **`WritePolicy.Check`** — the engine-side gate. Denied means `Rejected`, logged, nothing on the wire.
+2. If `TagValueEncoder.RequiresReadModifyWrite`, **read the register first**, apply the bit, and write the whole register. See below.
+3. Encode and write via FC 05, 06 or 16.
+4. **Read back**, unless `Access == WriteOnly`.
+5. Record the audit entry.
+6. Update `TagCache` from the **read-back**, or mark `Uncertain` when there is none.
+
+**Read-modify-write for bit tags.** Modbus RTU is single-master and this application is the master, so nothing else initiates traffic between the read and the write, and `ChannelWorker` runs them back to back on its own thread with no poll interleaved. The residual hazard is the device changing another bit of that register in the window; that write would be lost. The audit row records the **whole register** before and after, so a clobbered bit is visible afterwards.
+
+**Quality on each path:**
+
+| Path | Cache quality | Audit `result` |
+|---|---|---|
+| Written and read back | `Good`, value from the read-back | `Written` |
+| `WriteOnly`, read-back skipped | `Uncertain` | `Written`, reason `"WriteOnly tag, not verifiable"` |
+| Written, read-back failed | `Uncertain` | `Written`, reason carries the read fault |
+| Policy denied | unchanged | `Rejected` |
+| Modbus exception | unchanged | `Failed` |
+
+A write that succeeded but could not be confirmed is **not** a failed write; recording it as one would mislead whoever reads the log later.
+
+- [ ] **Step 1: Write the failing tests**
+
+`tests/EsModbus.Core.Tests/Engine/ChannelWorkerWriteExecutionTests.cs` — use the same `Harness` shape as Task 6, adding a recording audit log:
+
+```csharp
+private sealed class RecordingAuditLog : IAuditLog
+{
+    public List<AuditEntry> Entries { get; } = [];
+
+    public void Record(AuditEntry entry) => Entries.Add(entry);
+
+    public void Flush() { }
+
+    public void Dispose() { }
+}
+```
+
+Cover these cases, each asserting both the audit row and the cache quality:
+
+1. `AWrittenValueIsReadBackAndCached` — write echo then read echo of the same value; audit `Written`, `ReadBackValue` equals `SentValue`, cache `Good`.
+2. `ADeviceThatClampsProducesDifferingSentAndReadBackValues` — write echo for 500, read echo returns 100; audit `Written` with `SentValue` 500 and `ReadBackValue` 100. **This is the row read-back exists to produce.**
+3. `APolicyDenialNeverReachesTheWire` — tag `Access = ReadOnly`; assert `transport.Written` is empty and audit `Rejected` with the policy reason.
+4. `AWriteOnlyTagSkipsReadBack` — only a write echo scripted; assert exactly one frame written, audit `Written` with empty `ReadBackValue` and reason mentioning `WriteOnly`, cache `Uncertain`.
+5. `AFailedReadBackIsStillAWrittenWrite` — write echo then a timeout; audit `Written`, empty `ReadBackValue`, cache `Uncertain`.
+6. `AModbusExceptionIsLoggedAsFailed` — write returns exception response; audit `Failed`, cache unchanged.
+7. `ABitWriteReadsModifiesAndWritesTheWholeRegister` — tag with `BitIndex = 3`; script a read echo of `0b0011`, then a write echo, then a read-back echo of `0b1011`. Assert the **write frame carries `0b1011`**, not `1`, and that the audit `oldValue`/`readBackValue` record the whole register.
+8. `TheInterFrameGapRunsOnEveryWriteOutcome` — inject a counting `sleep` and assert it fired for a denied write, a failed write and a successful one.
+
+Test 7 is the one that would catch a naive implementation writing the bit value directly instead of the modified register.
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `dotnet test --filter ChannelWorkerWriteExecutionTests`
+Expected: FAIL — the constructor does not take an `IAuditLog`.
+
+- [ ] **Step 3: Extend the constructor**
+
+Add `IAuditLog auditLog` and `string user` to the `ChannelWorker` constructor, storing both. Update `EngineHost`'s construction of workers in Task 9.
+
+- [ ] **Step 4: Replace `ExecuteWrite`**
+
+Structure it exactly as the numbered list above. Key points the implementation must honour:
+
+- `WritePolicy.Check` runs **before** anything touches the transport.
+- The bit path reads the register, calls `TagValueEncoder.ApplyBit`, then writes with `WriteSingleRegister` — the read and write are adjacent with no poll between.
+- Read-back uses `ReadRegisters`/`ReadBits` with the tag's original read function code, not the write code.
+- The `finally` still calls `sleep(interFrameDelay)` on every path.
+- The audit entry is recorded on **every** outcome, including `Rejected` and `Failed`.
+- Cache updates use `TagValueDecoder` on the read-back registers so the value goes through the same decode path as a poll.
+
+- [ ] **Step 5: Run the tests and the full suite**
+
+Run: `dotnet test --filter ChannelWorkerWriteExecutionTests`
+Expected: PASS, 8 tests.
+
+Run: `dotnet test`
+Expected: PASS, all tests.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/EsModbus.Core/Engine/ChannelWorker.cs tests/EsModbus.Core.Tests/Engine/ChannelWorkerWriteExecutionTests.cs
+git commit -m "feat: enforce write policy, verify by read-back, record every attempt"
+```
+
+---
+
+### Task 9: `EngineHost.Write`
+
+**Files:**
+- Modify: `src/EsModbus.Core/Engine/EngineHost.cs`
+- Modify: `src/EsModbus.App/AppServices.cs`
+- Test: `tests/EsModbus.Core.Tests/Engine/EngineHostWriteTests.cs`
+
+**Interfaces:**
+- Produces:
+  - `EngineHost` constructor gains `IAuditLog auditLog`
+  - `WriteCheck EngineHost.Write(string deviceInstanceId, TagDefinition tag, double value)` — checks policy, and on success enqueues on the owning channel's worker and returns `WriteCheck.Ok()`
+
+`Write` finds the channel whose worker owns that device id and enqueues there. An unknown device id returns a denial rather than throwing — the UI should show a reason, not crash, consistent with Phase 1's rule that faults become observable state.
+
+`EngineHost.Dispose` disposes the audit log exactly once, alongside the historian.
+
+`AppServices.OpenWorkspace` constructs a `CsvAuditLog` at `StorageLocations.AuditDirectory(Root)` — add that helper to `StorageLocations` beside the existing three — and passes it to `EngineHost`.
+
+Tests: enqueues on the correct worker; an unknown device id is denied with a reason and enqueues nothing; a policy denial does not enqueue; `Dispose` disposes the audit log.
+
+- [ ] **Step 1: Write the failing tests**, following the shape of the existing `EngineHostTests`, using a `RecordingAuditLog`.
+- [ ] **Step 2: Run them; confirm they fail because `Write` does not exist.**
+- [ ] **Step 3: Add `StorageLocations.AuditDirectory`, the constructor parameter, `Write`, and the disposal.**
+- [ ] **Step 4: Wire `AppServices.OpenWorkspace` to build and pass the `CsvAuditLog`.**
+- [ ] **Step 5: Run the tests and the full suite.**
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/EsModbus.Core/Engine/EngineHost.cs src/EsModbus.Core/Storage/StorageLocations.cs src/EsModbus.App/AppServices.cs tests/EsModbus.Core.Tests/Engine/EngineHostWriteTests.cs
+git commit -m "feat: expose writes through the engine host with an audit log"
+```
+
+---
+
+### Task 10: Grid editing and the confirmation dialog
+
+**Files:**
+- Create: `src/EsModbus.App/Views/ConfirmWriteWindow.xaml` and `.xaml.cs`
+- Create: `src/EsModbus.App/ViewModels/ConfirmWriteViewModel.cs`
+- Modify: `src/EsModbus.App/ViewModels/ObservableTag.cs`, `MainViewModel.cs`, `MainWindow.xaml`
+
+**Interfaces:**
+- Consumes: `EngineHost.Write`, `WritePolicy.Check`, `TagValueEncoder.Encode`, `AppServices`.
+- Produces: `ObservableTag` gains `bool IsWritable` and an editable `string EditValue`; `MainViewModel` gains `RelayCommand<ObservableTag> CommitWriteCommand`.
+
+The Value column becomes editable **only** for writable tags — bind `IsReadOnly` to `!IsWritable`, computed from `TagAccess` and the data type, so a read-only tag cannot even be typed into.
+
+On commit: parse the text (a non-numeric entry shows a message and does not proceed), call `WritePolicy.Check` for the early rejection, call `TagValueEncoder.Encode` to obtain `RawDisplay`, then show `ConfirmWriteWindow` with device, tag, old value, new value **and the raw value going out**. There is no "do not ask again" — a write to a live device always costs one deliberate second action.
+
+On confirm, call `EngineHost.Write` and surface any denial in the status bar.
+
+**Watch the WPF hazards Phase 1 hit twice**: a `DataGrid` cell edit needs `UpdateSourceTrigger=PropertyChanged` to commit, and a `RelativeSource` binding placed on a `DataGridColumn` cannot resolve because columns are not in the visual tree. Use a `DataGridTemplateColumn` with the editor in its `CellEditingTemplate`.
+
+**Manual verification** — a clean build proves very little for XAML, so drive the real app with Windows UI Automation as Tasks 20–24 of Phase 1 did:
+
+1. A read-only tag's Value cell refuses to enter edit mode.
+2. Editing a writable tag and pressing Enter opens the dialog showing old, new **and raw** values.
+3. Cancelling sends nothing — assert no new audit row.
+4. Confirming against a non-existent COM port logs `Failed` and leaves the window responsive.
+5. A value above `Max` is rejected before the dialog appears, with the reason visible.
+6. Entering text that is not a number is refused without throwing.
+
+Report per item: verified / not verified / how. State plainly anything you could not observe.
+
+- [ ] **Step 1: Add `IsWritable` and `EditValue` to `ObservableTag`.**
+- [ ] **Step 2: Build `ConfirmWriteViewModel` and `ConfirmWriteWindow`.**
+- [ ] **Step 3: Convert the Value column to a `DataGridTemplateColumn` with a read-only display template and an editing template.**
+- [ ] **Step 4: Add `CommitWriteCommand` wiring policy check, encode, dialog and `EngineHost.Write`.**
+- [ ] **Step 5: `dotnet build`, full test suite.**
+- [ ] **Step 6: Work the six-item manual checklist against the running app.**
+- [ ] **Step 7: Commit**
+
+```bash
+git add src/EsModbus.App
+git commit -m "feat: write a value from the live grid with confirmation"
+```
+
+---
+
+## Phase 2 acceptance
+
+1. `dotnet test` passes with no hardware attached, including the write-path tests.
+2. A technician changes a writable tag from the grid, sees the confirmation with the raw value, and watches the value update from the device's own read-back.
+3. A value outside `Min`/`Max`, or on a `ReadOnly` tag, is refused with a reason and never reaches the wire.
+4. A device that clamps a written value produces an audit row where `sentValue` and `readBackValue` differ.
+5. With a burst of queued writes, monitoring continues in the same tick.
+6. `audit/<date>.csv` accounts for every attempt, including rejections.
