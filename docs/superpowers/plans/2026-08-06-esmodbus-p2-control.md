@@ -1533,3 +1533,374 @@ git commit -m "feat: add Modbus write transactions for FC 05, 06 and 16"
 ```
 
 ---
+
+### Task 6: `WriteRequest` and the capped write queue
+
+**Files:**
+- Create: `src/EsModbus.Core/Engine/WriteRequest.cs`
+- Modify: `src/EsModbus.Core/Engine/ChannelWorker.cs`
+- Test: `tests/EsModbus.Core.Tests/Engine/ChannelWorkerWriteQueueTests.cs`
+
+**Interfaces:**
+- Consumes: `TagDefinition`, `DeviceInstance`, `TagKey`, `ChannelWorker.RunOnce`.
+- Produces:
+  - `enum WriteOutcome { Written, Rejected, Failed }`
+  - `sealed class WriteRequest` — `Guid Id`, `string DeviceInstanceId`, `TagDefinition Tag`, `double Value`, `DateTimeOffset EnqueuedUtc`
+  - `void ChannelWorker.EnqueueWrite(WriteRequest request)`
+  - `int ChannelWorker.PendingWriteCount { get; }`
+  - `const int ChannelWorker.MaxWritesPerTick = 4`
+
+This task adds the queue and proves it drains ahead of polling and cannot starve it. **Execution semantics — read-back, `WriteOnly`, bit writes — are Task 7.** For this task a drained write simply calls the client and records nothing; Task 7 adds the rest.
+
+Two properties this task exists to pin:
+
+**Writes drain before `scheduler.TakeDue()`.** An operator pressing send should not wait behind a poll cycle. `RunOnce` drains up to `MaxWritesPerTick` writes, then polls in the same tick.
+
+**The cap is real.** Enqueue more than the cap and polling must still happen in that same tick. Without this an operator holding a key down stops the bus reading anything.
+
+The queue is a `Queue<WriteRequest>` guarded by a plain `object` lock, because `EnqueueWrite` is called from the UI thread while the worker thread drains.
+
+- [ ] **Step 1: Write the failing tests**
+
+`tests/EsModbus.Core.Tests/Engine/ChannelWorkerWriteQueueTests.cs`:
+
+```csharp
+using EsModbus.Core.Diagnostics;
+using EsModbus.Core.Engine;
+using EsModbus.Core.Profiles;
+using EsModbus.Core.Protocol;
+using EsModbus.Core.Tests.Time;
+using EsModbus.Core.Tests.Transport;
+using EsModbus.Core.Transport;
+using EsModbus.Core.Values;
+using EsModbus.Core.Workspaces;
+
+namespace EsModbus.Core.Tests.Engine;
+
+public class ChannelWorkerWriteQueueTests
+{
+    private static TagDefinition WritableTag() => new()
+    {
+        Name = "setpoint",
+        Address = 0,
+        DataType = ModbusDataType.UInt16,
+        FunctionCode = FunctionCode.ReadHoldingRegisters,
+        Access = TagAccess.ReadWrite,
+        PollGroup = "default",
+    };
+
+    private static DeviceProfile Profile() => new()
+    {
+        Id = "p",
+        Name = "P",
+        PollGroups = [new PollGroupDefinition { Name = "default", IntervalMs = 1000 }],
+        Tags = [WritableTag()],
+    };
+
+    private static ChannelConfig Config() => new()
+    {
+        Id = "bus-1",
+        Serial = new SerialSettings { PortName = "COM9" },
+        RetryCount = 1,
+        Devices =
+        [
+            new DeviceInstance
+            {
+                Id = "meter-1",
+                DisplayName = "Meter 1",
+                ProfileId = "p",
+                SlaveId = 1,
+            },
+        ],
+    };
+
+    private sealed class Harness
+    {
+        public FakeClock Clock { get; } = new(DateTimeOffset.UnixEpoch);
+
+        public TagCache Cache { get; } = new();
+
+        public ChannelStats Stats { get; } = new();
+
+        public List<FakeSerialTransport> Transports { get; } = [];
+
+        public ChannelWorker Create() => new(
+            Config(),
+            new Dictionary<string, DeviceProfile> { ["p"] = Profile() },
+            () =>
+            {
+                var transport = new FakeSerialTransport();
+                Transports.Add(transport);
+                return transport;
+            },
+            Cache,
+            Stats,
+            Clock,
+            sleep: _ => { });
+    }
+
+    /// <summary>Echo for a WriteSingleRegister of value 5 at address 0, slave 1.</summary>
+    private static byte[] WriteEcho(ushort value) =>
+        ModbusCrc.Append([0x01, 0x06, 0x00, 0x00, (byte)(value >> 8), (byte)(value & 0xFF)]);
+
+    private static byte[] ReadEcho(ushort value) =>
+        ModbusCrc.Append([0x01, 0x03, 0x02, (byte)(value >> 8), (byte)(value & 0xFF)]);
+
+    private static WriteRequest Request(double value) =>
+        new()
+        {
+            DeviceInstanceId = "meter-1",
+            Tag = WritableTag(),
+            Value = value,
+            EnqueuedUtc = DateTimeOffset.UnixEpoch,
+        };
+
+    [Fact]
+    public void AnEnqueuedWriteIsCounted()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create();
+
+        worker.EnqueueWrite(Request(5));
+
+        Assert.Equal(1, worker.PendingWriteCount);
+    }
+
+    [Fact]
+    public void AWriteIsSentAheadOfThePoll()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create();
+        worker.RunOnce(); // connect
+        worker.EnqueueWrite(Request(5));
+        harness.Transports[0].EnqueueResponse(WriteEcho(5));
+        harness.Transports[0].EnqueueResponse(ReadEcho(5));
+        harness.Transports[0].EnqueueResponse(ReadEcho(5));
+
+        worker.RunOnce();
+
+        // The first frame on the wire is the write (FC 06), not the poll (FC 03).
+        Assert.Equal(0x06, harness.Transports[0].Written[0][1]);
+    }
+
+    [Fact]
+    public void TheQueueDrainsAtMostMaxWritesPerTick()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create();
+        worker.RunOnce();
+
+        for (int i = 0; i < ChannelWorker.MaxWritesPerTick + 3; i++)
+        {
+            worker.EnqueueWrite(Request(i));
+        }
+
+        for (int i = 0; i < 40; i++)
+        {
+            harness.Transports[0].EnqueueResponse(WriteEcho(0));
+        }
+
+        worker.RunOnce();
+
+        Assert.Equal(3, worker.PendingWriteCount);
+    }
+
+    [Fact]
+    public void PollingStillHappensInATickThatDrainsAFullQueue()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create();
+        worker.RunOnce();
+
+        for (int i = 0; i < ChannelWorker.MaxWritesPerTick + 3; i++)
+        {
+            worker.EnqueueWrite(Request(i));
+        }
+
+        for (int i = 0; i < 40; i++)
+        {
+            harness.Transports[0].EnqueueResponse(WriteEcho(0));
+        }
+
+        worker.RunOnce();
+
+        // A poll read (FC 03) must appear even though the queue was over-full.
+        Assert.Contains(harness.Transports[0].Written, frame => frame[1] == 0x03);
+    }
+
+    [Fact]
+    public void AWriteIsNotAttemptedWhileDisconnected()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create();
+        worker.EnqueueWrite(Request(5));
+
+        // Never connected: RunOnce spends this tick on TryConnect.
+        worker.RunOnce();
+
+        Assert.Equal(1, worker.PendingWriteCount);
+    }
+}
+```
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `dotnet test --filter ChannelWorkerWriteQueueTests`
+Expected: FAIL, `WriteRequest` does not exist.
+
+- [ ] **Step 3: Add `WriteRequest`**
+
+`src/EsModbus.Core/Engine/WriteRequest.cs`:
+
+```csharp
+using EsModbus.Core.Profiles;
+
+namespace EsModbus.Core.Engine;
+
+public enum WriteOutcome
+{
+    Written,
+    Rejected,
+    Failed,
+}
+
+/// <summary>One operator-initiated write, queued for a channel worker.</summary>
+public sealed class WriteRequest
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+
+    public required string DeviceInstanceId { get; init; }
+
+    public required TagDefinition Tag { get; init; }
+
+    public required double Value { get; init; }
+
+    public required DateTimeOffset EnqueuedUtc { get; init; }
+}
+```
+
+- [ ] **Step 4: Add the queue to `ChannelWorker`**
+
+Add these members:
+
+```csharp
+    /// <summary>
+    /// A burst of writes must not stop the bus reading anything, so the worker
+    /// drains at most this many per tick and then polls regardless.
+    /// </summary>
+    public const int MaxWritesPerTick = 4;
+
+    private readonly object writeGate = new();
+    private readonly Queue<WriteRequest> writeQueue = new();
+
+    public int PendingWriteCount
+    {
+        get
+        {
+            lock (writeGate)
+            {
+                return writeQueue.Count;
+            }
+        }
+    }
+
+    public void EnqueueWrite(WriteRequest request)
+    {
+        lock (writeGate)
+        {
+            writeQueue.Enqueue(request);
+        }
+    }
+
+    private List<WriteRequest> TakeWrites()
+    {
+        List<WriteRequest> taken = [];
+
+        lock (writeGate)
+        {
+            while (taken.Count < MaxWritesPerTick && writeQueue.Count > 0)
+            {
+                taken.Add(writeQueue.Dequeue());
+            }
+        }
+
+        return taken;
+    }
+```
+
+Then in `RunOnce`, immediately after the connection check and **before** `scheduler.TakeDue()`:
+
+```csharp
+        foreach (WriteRequest request in TakeWrites())
+        {
+            if (!ExecuteWrite(request))
+            {
+                // The port vanished; abandon the rest of this tick.
+                return true;
+            }
+        }
+```
+
+And add a minimal `ExecuteWrite` returning `false` only on port loss. Task 7 replaces its body with the full semantics; for now it encodes, writes, and treats faults the way `ExecuteWithRetries` already does:
+
+```csharp
+    private bool ExecuteWrite(WriteRequest request)
+    {
+        ModbusRtuClient active = client ?? throw new IOException("Channel has no open client.");
+        DeviceInstance device = config.Devices.First(d => d.Id == request.DeviceInstanceId);
+
+        try
+        {
+            EncodedWrite encoded = TagValueEncoder.Encode(request.Tag, request.Value);
+
+            switch (encoded.FunctionCode)
+            {
+                case FunctionCode.WriteSingleCoil:
+                    active.WriteSingleCoil(device.SlaveId, encoded.Address, encoded.CoilValue);
+                    break;
+                case FunctionCode.WriteSingleRegister:
+                    active.WriteSingleRegister(device.SlaveId, encoded.Address, encoded.Registers[0]);
+                    break;
+                default:
+                    active.WriteMultipleRegisters(device.SlaveId, encoded.Address, encoded.Registers);
+                    break;
+            }
+
+            stats.RecordSuccess(device.SlaveId);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            HandlePortLoss(exception);
+            return false;
+        }
+        catch (ModbusProtocolException)
+        {
+            stats.RecordFramingError(device.SlaveId);
+        }
+        finally
+        {
+            sleep(interFrameDelay);
+        }
+
+        return true;
+    }
+```
+
+Note the `finally`: the inter-frame gap runs on **every** write outcome, matching the fix Phase 1's final review applied to `Execute`. A write path that skipped it would reintroduce the bug that was just closed.
+
+- [ ] **Step 5: Run the tests and the full suite**
+
+Run: `dotnet test --filter ChannelWorkerWriteQueueTests`
+Expected: PASS, 5 tests.
+
+Run: `dotnet test`
+Expected: PASS, all tests.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/EsModbus.Core/Engine tests/EsModbus.Core.Tests/Engine/ChannelWorkerWriteQueueTests.cs
+git commit -m "feat: add a capped write queue drained ahead of polling"
+```
+
+---
