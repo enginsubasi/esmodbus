@@ -1904,3 +1904,366 @@ git commit -m "feat: add a capped write queue drained ahead of polling"
 ```
 
 ---
+
+### Task 7: `IAuditLog` and `CsvAuditLog`
+
+**Files:**
+- Create: `src/EsModbus.Core/Audit/IAuditLog.cs`
+- Create: `src/EsModbus.Core/Audit/CsvAuditLog.cs`
+- Test: `tests/EsModbus.Core.Tests/Audit/CsvAuditLogTests.cs`
+
+**Interfaces:**
+- Consumes: `IClock`, `WriteOutcome`, `CsvHistorian.Escape` (internal, same assembly).
+- Produces:
+  - `readonly record struct AuditEntry(DateTimeOffset TimestampUtc, string User, string Device, string Tag, string OldValue, string SentValue, string ReadBackValue, WriteOutcome Result, string Reason)`
+  - `interface IAuditLog : IDisposable { void Record(AuditEntry entry); void Flush(); }`
+  - `sealed class CsvAuditLog(string auditDirectory, IClock clock) : IAuditLog`
+
+Header, written once per new file:
+
+```
+timestamp,user,device,tag,oldValue,sentValue,readBackValue,result,reason
+```
+
+One file per day, `<auditDirectory>/<yyyyMMdd>.csv`. **Never mixed with readings** — a technician handing over proof of what was changed should not be handing over a million rows of telemetry. **Never deleted**: no retention setting, no rotation beyond the daily boundary. An audit trail that removes its own evidence is worth less than one that does not.
+
+Unlike the historian there is no deadband and no heartbeat: **every** attempt is written, including rejected ones. An operator repeatedly pushing a value past its limit is exactly what an audit trail should reveal.
+
+Values are strings, not doubles, because `readBackValue` is legitimately empty for a `WriteOnly` tag or a failed read-back, and an empty cell says that more honestly than `NaN`.
+
+- [ ] **Step 1: Write the failing tests**
+
+`tests/EsModbus.Core.Tests/Audit/CsvAuditLogTests.cs`:
+
+```csharp
+using EsModbus.Core.Audit;
+using EsModbus.Core.Engine;
+using EsModbus.Core.Tests.Time;
+
+namespace EsModbus.Core.Tests.Audit;
+
+public sealed class CsvAuditLogTests : IDisposable
+{
+    private static readonly DateTimeOffset At = new(2026, 8, 6, 9, 30, 0, TimeSpan.Zero);
+
+    private readonly string root =
+        Path.Combine(Path.GetTempPath(), "esmodbus-tests", Guid.NewGuid().ToString("N"));
+
+    private readonly FakeClock clock = new(At);
+
+    private CsvAuditLog Create() => new(root, clock);
+
+    private string[] ReadLines(string day = "20260806") =>
+        File.ReadAllLines(Path.Combine(root, $"{day}.csv"));
+
+    private static AuditEntry Entry(
+        WriteOutcome result = WriteOutcome.Written,
+        string readBack = "238",
+        string reason = "") =>
+        new(At, "engin", "meter-1", "setpoint", "230", "238", readBack, result, reason);
+
+    [Fact]
+    public void TheFirstRecordWritesAHeaderAndOneRow()
+    {
+        using (CsvAuditLog log = Create())
+        {
+            log.Record(Entry());
+            log.Flush();
+        }
+
+        string[] lines = ReadLines();
+        Assert.Equal(
+            "timestamp,user,device,tag,oldValue,sentValue,readBackValue,result,reason",
+            lines[0]);
+        Assert.Contains("engin,meter-1,setpoint,230,238,238,Written", lines[1]);
+    }
+
+    [Fact]
+    public void EveryAttemptIsWrittenWithNoDeduplication()
+    {
+        using (CsvAuditLog log = Create())
+        {
+            log.Record(Entry());
+            log.Record(Entry());
+            log.Record(Entry());
+            log.Flush();
+        }
+
+        Assert.Equal(4, ReadLines().Length);
+    }
+
+    [Fact]
+    public void ARejectedWriteIsRecorded()
+    {
+        using (CsvAuditLog log = Create())
+        {
+            log.Record(Entry(WriteOutcome.Rejected, readBack: "", reason: "above the maximum"));
+            log.Flush();
+        }
+
+        string row = ReadLines()[1];
+        Assert.Contains("Rejected", row);
+        Assert.Contains("above the maximum", row);
+    }
+
+    [Fact]
+    public void AnEmptyReadBackIsWrittenAsAnEmptyCell()
+    {
+        using (CsvAuditLog log = Create())
+        {
+            log.Record(Entry(readBack: "", reason: "WriteOnly tag, not verifiable"));
+            log.Flush();
+        }
+
+        Assert.Contains("230,238,,Written", ReadLines()[1]);
+    }
+
+    [Fact]
+    public void TimestampsAreRoundTrippableUtc()
+    {
+        using (CsvAuditLog log = Create())
+        {
+            log.Record(Entry());
+            log.Flush();
+        }
+
+        Assert.StartsWith("2026-08-06T09:30:00", ReadLines()[1]);
+    }
+
+    [Fact]
+    public void CrossingMidnightStartsANewDailyFile()
+    {
+        using (CsvAuditLog log = Create())
+        {
+            log.Record(Entry());
+            clock.Advance(TimeSpan.FromHours(15));
+            log.Record(Entry());
+            log.Flush();
+        }
+
+        Assert.Equal(2, ReadLines("20260806").Length);
+        Assert.Equal(2, ReadLines("20260807").Length);
+    }
+
+    [Fact]
+    public void ReopeningAnExistingDayAppendsWithoutADuplicateHeader()
+    {
+        using (CsvAuditLog first = Create())
+        {
+            first.Record(Entry());
+            first.Flush();
+        }
+
+        using (CsvAuditLog second = Create())
+        {
+            second.Record(Entry());
+            second.Flush();
+        }
+
+        string[] lines = ReadLines();
+        Assert.Equal(3, lines.Length);
+        Assert.DoesNotContain("timestamp,user", lines[2]);
+    }
+
+    [Fact]
+    public void AReasonContainingACommaIsQuoted()
+    {
+        using (CsvAuditLog log = Create())
+        {
+            log.Record(Entry(WriteOutcome.Rejected, readBack: "", reason: "below min, see limits"));
+            log.Flush();
+        }
+
+        Assert.Contains("\"below min, see limits\"", ReadLines()[1]);
+    }
+
+    [Fact]
+    public void RecordAfterDisposeThrows()
+    {
+        CsvAuditLog log = Create();
+        log.Record(Entry());
+        log.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => log.Record(Entry()));
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(root))
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+}
+```
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `dotnet test --filter CsvAuditLogTests`
+Expected: FAIL, `CsvAuditLog` does not exist.
+
+- [ ] **Step 3: Write the implementation**
+
+`src/EsModbus.Core/Audit/IAuditLog.cs`:
+
+```csharp
+using EsModbus.Core.Engine;
+
+namespace EsModbus.Core.Audit;
+
+/// <summary>One recorded write attempt, successful or not.</summary>
+public readonly record struct AuditEntry(
+    DateTimeOffset TimestampUtc,
+    string User,
+    string Device,
+    string Tag,
+    string OldValue,
+    string SentValue,
+    string ReadBackValue,
+    WriteOutcome Result,
+    string Reason);
+
+/// <summary>
+/// The audit seam. Phase 2 ships a CSV implementation; substituting a database
+/// later requires no change above this interface, exactly as IHistorian works.
+/// </summary>
+public interface IAuditLog : IDisposable
+{
+    void Record(AuditEntry entry);
+
+    void Flush();
+}
+```
+
+`src/EsModbus.Core/Audit/CsvAuditLog.cs`:
+
+```csharp
+using System.Globalization;
+using EsModbus.Core.Historian;
+using EsModbus.Core.Time;
+
+namespace EsModbus.Core.Audit;
+
+/// <summary>
+/// Appends every write attempt to one narrow CSV per day, kept separate from
+/// readings so the record stays small enough to hand over as proof. Files are
+/// never deleted: an audit trail that removes its own evidence is worth less
+/// than one that does not.
+/// </summary>
+public sealed class CsvAuditLog(string auditDirectory, IClock clock) : IAuditLog
+{
+    private const string Header =
+        "timestamp,user,device,tag,oldValue,sentValue,readBackValue,result,reason";
+
+    private readonly object gate = new();
+
+    private StreamWriter? writer;
+    private string? openDay;
+    private bool disposed;
+
+    public void Record(AuditEntry entry)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+
+            // Unlike the historian there is no deadband and no heartbeat:
+            // every attempt is written, including rejections.
+            StreamWriter target = WriterFor(clock.UtcNow);
+
+            target.Write(entry.TimestampUtc.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
+            target.Write(',');
+            target.Write(CsvHistorian.Escape(entry.User));
+            target.Write(',');
+            target.Write(CsvHistorian.Escape(entry.Device));
+            target.Write(',');
+            target.Write(CsvHistorian.Escape(entry.Tag));
+            target.Write(',');
+            target.Write(CsvHistorian.Escape(entry.OldValue));
+            target.Write(',');
+            target.Write(CsvHistorian.Escape(entry.SentValue));
+            target.Write(',');
+            target.Write(CsvHistorian.Escape(entry.ReadBackValue));
+            target.Write(',');
+            target.Write(entry.Result);
+            target.Write(',');
+            target.Write(CsvHistorian.Escape(entry.Reason));
+            target.Write('\n');
+        }
+    }
+
+    public void Flush()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            writer?.Flush();
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            writer?.Flush();
+            writer?.Dispose();
+            writer = null;
+            openDay = null;
+            disposed = true;
+        }
+    }
+
+    private StreamWriter WriterFor(DateTimeOffset utcNow)
+    {
+        string day = utcNow.UtcDateTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+
+        if (writer is not null && openDay == day)
+        {
+            return writer;
+        }
+
+        writer?.Flush();
+        writer?.Dispose();
+
+        Directory.CreateDirectory(auditDirectory);
+        string path = Path.Combine(auditDirectory, day + ".csv");
+
+        // Computed from disk, so reopening an existing day appends rather
+        // than writing a second header.
+        bool isNew = !File.Exists(path);
+
+        writer = new StreamWriter(path, append: true);
+        openDay = day;
+
+        if (isNew)
+        {
+            writer.Write(Header);
+            writer.Write('\n');
+        }
+
+        return writer;
+    }
+}
+```
+
+- [ ] **Step 4: Run the tests and the full suite**
+
+Run: `dotnet test --filter CsvAuditLogTests`
+Expected: PASS, 9 tests.
+
+Run: `dotnet test`
+Expected: PASS, all tests. Build at zero warnings.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/EsModbus.Core/Audit tests/EsModbus.Core.Tests/Audit
+git commit -m "feat: record every write attempt in a daily audit CSV"
+```
+
+---
