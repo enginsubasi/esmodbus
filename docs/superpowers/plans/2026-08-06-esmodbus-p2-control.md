@@ -738,3 +738,798 @@ git commit -m "feat: add write policy enforcing access, range and enum limits"
 ```
 
 ---
+
+### Task 4: `TagValueEncoder`
+
+**Files:**
+- Create: `src/EsModbus.Core/Values/TagValueEncoder.cs`
+- Test: `tests/EsModbus.Core.Tests/Values/TagValueEncoderTests.cs`
+
+**Interfaces:**
+- Consumes: `TagDefinition`, `ModbusDataType`, `WordOrder`, `FunctionCode`, `FunctionCodeExtensions.IsBitFunction`, `TagLayout.RegisterCount`.
+- Produces:
+  - `readonly record struct EncodedWrite(FunctionCode FunctionCode, ushort Address, ushort[] Registers, bool CoilValue, string RawDisplay)`
+  - `static EncodedWrite TagValueEncoder.Encode(TagDefinition tag, double value)`
+  - `static bool TagValueEncoder.RequiresReadModifyWrite(TagDefinition tag)`
+  - `static ushort TagValueEncoder.ApplyBit(ushort currentRegister, int bitIndex, bool set)`
+
+The exact inverse of Phase 1's `TagValueDecoder`. The two must stay symmetric: anything encoded then decoded returns the value that went in, which the round-trip test pins.
+
+**Function code selection**, driven by the tag:
+
+| Tag shape | Function code |
+|---|---|
+| `Bool` on a coil function | FC 05 `WriteSingleCoil` |
+| One register (`Int16`, `UInt16`) | FC 06 `WriteSingleRegister` |
+| Two registers (`Int32`, `UInt32`, `Float32`) | FC 16 `WriteMultipleRegisters` |
+
+FC 16 is used **only** where a tag genuinely spans two registers — some older devices implement FC 06 but not FC 16, so a single-register write must never be widened for uniformity.
+
+**Encoding order**, reversing the decode chain: apply `(value - Offset) / Scale`; for **integer** types round to nearest away from zero; for `Float32` do **not** round, because the register pair carries an IEEE-754 float and rounding would destroy the precision the format exists to keep; reinterpret per `DataType`; split 32-bit values across two registers honouring `WordOrder`.
+
+`RawDisplay` carries what actually goes on the wire, for the confirmation dialog. An operator entering 23.75 at `Scale = 0.1` sees `238`, not `237.5`.
+
+`BitIndex` tags are **not** encoded here. `RequiresReadModifyWrite` returns true for them, and `ChannelWorker` (Task 7) reads the register, calls `ApplyBit`, and writes the whole register back.
+
+- [ ] **Step 1: Write the failing tests**
+
+`tests/EsModbus.Core.Tests/Values/TagValueEncoderTests.cs`:
+
+```csharp
+using EsModbus.Core.Profiles;
+using EsModbus.Core.Protocol;
+using EsModbus.Core.Values;
+
+namespace EsModbus.Core.Tests.Values;
+
+public class TagValueEncoderTests
+{
+    private static readonly DateTimeOffset At = DateTimeOffset.UnixEpoch;
+
+    private static TagDefinition Tag(
+        ModbusDataType dataType,
+        FunctionCode functionCode = FunctionCode.ReadHoldingRegisters,
+        double scale = 1.0,
+        double offset = 0.0,
+        WordOrder wordOrder = WordOrder.HighWordFirst) =>
+        new()
+        {
+            Name = "t",
+            Address = 10,
+            DataType = dataType,
+            FunctionCode = functionCode,
+            Scale = scale,
+            Offset = offset,
+            WordOrder = wordOrder,
+            Access = TagAccess.ReadWrite,
+        };
+
+    [Fact]
+    public void ACoilTagEncodesAsWriteSingleCoil()
+    {
+        EncodedWrite encoded = TagValueEncoder.Encode(
+            Tag(ModbusDataType.Bool, FunctionCode.ReadCoils), 1);
+
+        Assert.Equal(FunctionCode.WriteSingleCoil, encoded.FunctionCode);
+        Assert.Equal(10, encoded.Address);
+        Assert.True(encoded.CoilValue);
+    }
+
+    [Fact]
+    public void ACoilTagEncodesZeroAsOff()
+    {
+        Assert.False(TagValueEncoder
+            .Encode(Tag(ModbusDataType.Bool, FunctionCode.ReadCoils), 0).CoilValue);
+    }
+
+    [Fact]
+    public void ASingleRegisterTagEncodesAsWriteSingleRegister()
+    {
+        EncodedWrite encoded = TagValueEncoder.Encode(Tag(ModbusDataType.UInt16), 1234);
+
+        Assert.Equal(FunctionCode.WriteSingleRegister, encoded.FunctionCode);
+        Assert.Equal([(ushort)1234], encoded.Registers);
+    }
+
+    [Fact]
+    public void ATwoRegisterTagEncodesAsWriteMultipleRegisters()
+    {
+        EncodedWrite encoded = TagValueEncoder.Encode(Tag(ModbusDataType.UInt32), 0x00010002);
+
+        Assert.Equal(FunctionCode.WriteMultipleRegisters, encoded.FunctionCode);
+        Assert.Equal([(ushort)0x0001, (ushort)0x0002], encoded.Registers);
+    }
+
+    [Fact]
+    public void LowWordFirstSwapsTheRegisterOrder()
+    {
+        EncodedWrite encoded = TagValueEncoder.Encode(
+            Tag(ModbusDataType.UInt32, wordOrder: WordOrder.LowWordFirst), 0x00010002);
+
+        Assert.Equal([(ushort)0x0002, (ushort)0x0001], encoded.Registers);
+    }
+
+    [Fact]
+    public void ScaleAndOffsetAreReversed()
+    {
+        // Decode is raw * 0.01 - 5.0, so 7.34 must encode back to 1234.
+        EncodedWrite encoded = TagValueEncoder.Encode(
+            Tag(ModbusDataType.Int16, scale: 0.01, offset: -5.0), 7.34);
+
+        Assert.Equal([(ushort)1234], encoded.Registers);
+    }
+
+    [Fact]
+    public void AValueThatDoesNotDivideEvenlyRoundsToNearest()
+    {
+        // 23.75 / 0.1 is 237.5, which rounds away from zero to 238.
+        EncodedWrite encoded = TagValueEncoder.Encode(
+            Tag(ModbusDataType.UInt16, scale: 0.1), 23.75);
+
+        Assert.Equal([(ushort)238], encoded.Registers);
+        Assert.Equal("238", encoded.RawDisplay);
+    }
+
+    [Fact]
+    public void ANegativeValueEncodesAsTwosComplement()
+    {
+        Assert.Equal(
+            [(ushort)0xFFFF],
+            TagValueEncoder.Encode(Tag(ModbusDataType.Int16), -1).Registers);
+    }
+
+    [Fact]
+    public void Float32EncodesIeee754WithoutRounding()
+    {
+        // 50.5f is 0x424A0000.
+        EncodedWrite encoded = TagValueEncoder.Encode(Tag(ModbusDataType.Float32), 50.5);
+
+        Assert.Equal([(ushort)0x424A, (ushort)0x0000], encoded.Registers);
+    }
+
+    [Fact]
+    public void EncodeThenDecodeRoundTripsForEveryNumericType()
+    {
+        (ModbusDataType Type, double Value)[] cases =
+        [
+            (ModbusDataType.Int16, -1234),
+            (ModbusDataType.UInt16, 4321),
+            (ModbusDataType.Int32, -70000),
+            (ModbusDataType.UInt32, 300000),
+            (ModbusDataType.Float32, 12.5),
+        ];
+
+        foreach ((ModbusDataType type, double value) in cases)
+        {
+            TagDefinition tag = Tag(type);
+            EncodedWrite encoded = TagValueEncoder.Encode(tag, value);
+            TagSample decoded = TagValueDecoder.DecodeRegisters(tag, encoded.Registers, 0, At);
+
+            Assert.Equal(value, decoded.Value, 3);
+        }
+    }
+
+    [Fact]
+    public void EncodeThenDecodeRoundTripsWithScaleAndOffset()
+    {
+        TagDefinition tag = Tag(ModbusDataType.Int16, scale: 0.1, offset: -20.0);
+
+        EncodedWrite encoded = TagValueEncoder.Encode(tag, 15.3);
+        TagSample decoded = TagValueDecoder.DecodeRegisters(tag, encoded.Registers, 0, At);
+
+        Assert.Equal(15.3, decoded.Value, 3);
+    }
+
+    [Fact]
+    public void RequiresReadModifyWriteIsTrueOnlyForBitIndexTags()
+    {
+        TagDefinition plain = Tag(ModbusDataType.UInt16);
+        TagDefinition bit = Tag(ModbusDataType.UInt16);
+        bit.BitIndex = 3;
+
+        Assert.False(TagValueEncoder.RequiresReadModifyWrite(plain));
+        Assert.True(TagValueEncoder.RequiresReadModifyWrite(bit));
+    }
+
+    [Fact]
+    public void ApplyBitSetsAndClearsWithoutDisturbingOtherBits()
+    {
+        Assert.Equal((ushort)0b1011, TagValueEncoder.ApplyBit(0b0011, 3, set: true));
+        Assert.Equal((ushort)0b0011, TagValueEncoder.ApplyBit(0b1011, 3, set: false));
+        Assert.Equal((ushort)0b1011, TagValueEncoder.ApplyBit(0b1011, 3, set: true));
+    }
+
+    [Fact]
+    public void EncodingAStringTagThrows()
+    {
+        TagDefinition tag = Tag(ModbusDataType.String);
+        tag.StringLength = 8;
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => TagValueEncoder.Encode(tag, 1));
+    }
+}
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `dotnet test --filter TagValueEncoderTests`
+Expected: FAIL, `TagValueEncoder` does not exist.
+
+- [ ] **Step 3: Write the implementation**
+
+`src/EsModbus.Core/Values/TagValueEncoder.cs`:
+
+```csharp
+using System.Globalization;
+using EsModbus.Core.Profiles;
+using EsModbus.Core.Protocol;
+
+namespace EsModbus.Core.Values;
+
+/// <summary>What will actually go on the wire for one write.</summary>
+public readonly record struct EncodedWrite(
+    FunctionCode FunctionCode,
+    ushort Address,
+    ushort[] Registers,
+    bool CoilValue,
+    string RawDisplay);
+
+/// <summary>
+/// The exact inverse of <see cref="TagValueDecoder"/>. Anything encoded then
+/// decoded must return the value that went in; the round-trip tests pin that.
+/// </summary>
+public static class TagValueEncoder
+{
+    /// <summary>A bit tag addresses one bit of a shared register, so it needs a read first.</summary>
+    public static bool RequiresReadModifyWrite(TagDefinition tag) => tag.BitIndex is not null;
+
+    public static ushort ApplyBit(ushort currentRegister, int bitIndex, bool set) =>
+        set
+            ? (ushort)(currentRegister | (1 << bitIndex))
+            : (ushort)(currentRegister & ~(1 << bitIndex));
+
+    public static EncodedWrite Encode(TagDefinition tag, double value)
+    {
+        if (tag.DataType == ModbusDataType.String)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(tag), tag.DataType, "String tags cannot be written.");
+        }
+
+        double scaled = (value - tag.Offset) / tag.Scale;
+
+        if (tag.FunctionCode.IsBitFunction() && tag.DataType == ModbusDataType.Bool)
+        {
+            bool on = scaled != 0;
+            return new EncodedWrite(
+                FunctionCode.WriteSingleCoil, tag.Address, [], on, on ? "1" : "0");
+        }
+
+        return TagLayout.RegisterCount(tag) == 2
+            ? EncodeTwoRegisters(tag, scaled)
+            : EncodeOneRegister(tag, scaled);
+    }
+
+    private static EncodedWrite EncodeOneRegister(TagDefinition tag, double scaled)
+    {
+        // Integer registers round rather than truncate, so 237.5 becomes 238 —
+        // and RawDisplay tells the operator so before they confirm.
+        long rounded = (long)Math.Round(scaled, MidpointRounding.AwayFromZero);
+
+        ushort register = tag.DataType == ModbusDataType.Int16
+            ? unchecked((ushort)(short)rounded)
+            : unchecked((ushort)rounded);
+
+        return new EncodedWrite(
+            FunctionCode.WriteSingleRegister,
+            tag.Address,
+            [register],
+            false,
+            register.ToString(CultureInfo.InvariantCulture));
+    }
+
+    private static EncodedWrite EncodeTwoRegisters(TagDefinition tag, double scaled)
+    {
+        uint bits;
+        string display;
+
+        if (tag.DataType == ModbusDataType.Float32)
+        {
+            // No rounding here: the register pair carries an IEEE-754 float, and
+            // rounding would destroy the precision the format exists to keep.
+            float single = (float)scaled;
+            bits = BitConverter.SingleToUInt32Bits(single);
+            display = single.ToString("R", CultureInfo.InvariantCulture);
+        }
+        else
+        {
+            long rounded = (long)Math.Round(scaled, MidpointRounding.AwayFromZero);
+            bits = tag.DataType == ModbusDataType.Int32
+                ? unchecked((uint)(int)rounded)
+                : unchecked((uint)rounded);
+            display = rounded.ToString(CultureInfo.InvariantCulture);
+        }
+
+        ushort high = (ushort)(bits >> 16);
+        ushort low = (ushort)(bits & 0xFFFF);
+
+        ushort[] registers = tag.WordOrder == WordOrder.HighWordFirst
+            ? [high, low]
+            : [low, high];
+
+        return new EncodedWrite(
+            FunctionCode.WriteMultipleRegisters, tag.Address, registers, false, display);
+    }
+}
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `dotnet test --filter TagValueEncoderTests`
+Expected: PASS, 15 tests.
+
+- [ ] **Step 5: Run the full suite**
+
+Run: `dotnet test`
+Expected: PASS, all tests. Build at zero warnings.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/EsModbus.Core/Values/TagValueEncoder.cs tests/EsModbus.Core.Tests/Values/TagValueEncoderTests.cs
+git commit -m "feat: encode engineering values back into register writes"
+```
+
+---
+
+### Task 5: Write transactions — FC 05, FC 06, FC 16
+
+**Files:**
+- Modify: `src/EsModbus.Core/Protocol/RtuFramer.cs`
+- Modify: `src/EsModbus.Core/Protocol/ModbusRtuClient.cs`
+- Test: `tests/EsModbus.Core.Tests/Protocol/RtuFramerWriteTests.cs`
+- Test: `tests/EsModbus.Core.Tests/Protocol/ModbusRtuClientWriteTests.cs`
+
+**Interfaces:**
+- Consumes: `ModbusCrc`, `FunctionCode`, the protocol exceptions, `ISerialTransport`, `FakeSerialTransport`.
+- Produces, on `RtuFramer`:
+  - `static byte[] BuildWriteSingleCoilRequest(byte slaveId, ushort address, bool on)`
+  - `static byte[] BuildWriteSingleRegisterRequest(byte slaveId, ushort address, ushort value)`
+  - `static byte[] BuildWriteMultipleRegistersRequest(byte slaveId, ushort address, ushort[] registers)`
+  - `static void ParseWriteResponse(ReadOnlySpan<byte> frame, byte expectedSlaveId, FunctionCode expectedFunctionCode, ushort expectedAddress)`
+- Produces, on `ModbusRtuClient`:
+  - `void WriteSingleCoil(byte slaveId, ushort address, bool on)`
+  - `void WriteSingleRegister(byte slaveId, ushort address, ushort value)`
+  - `void WriteMultipleRegisters(byte slaveId, ushort address, ushort[] registers)`
+
+**Frame shapes.** A write response is a fixed 8 bytes, unlike a read response whose length depends on a byte count:
+
+| Code | Request | Response |
+|---|---|---|
+| FC 05 | slave, 0x05, addr(2), 0xFF00 on / 0x0000 off, CRC | echoes the request exactly |
+| FC 06 | slave, 0x06, addr(2), value(2), CRC | echoes the request exactly |
+| FC 16 | slave, 0x10, addr(2), qty(2), byteCount(1), data(2×qty), CRC | slave, 0x10, addr(2), qty(2), CRC |
+
+`ParseWriteResponse` validates CRC first, then the exception flag, then slave id, function code, and the echoed address. **Checking the echoed address matters**: a slave answering about a different register than the one written is a bus or addressing fault, and silently accepting it would report a write as successful that went somewhere else.
+
+An exception response is 5 bytes as usual, so `Transact` reads the 3-byte header, branches on the exception flag, then reads either 2 more bytes or 5 more.
+
+- [ ] **Step 1: Write the failing framer tests**
+
+`tests/EsModbus.Core.Tests/Protocol/RtuFramerWriteTests.cs`:
+
+```csharp
+using EsModbus.Core.Protocol;
+
+namespace EsModbus.Core.Tests.Protocol;
+
+public class RtuFramerWriteTests
+{
+    [Fact]
+    public void WriteSingleCoilOnUsesFf00()
+    {
+        byte[] frame = RtuFramer.BuildWriteSingleCoilRequest(0x11, 0x00AC, on: true);
+
+        Assert.Equal(
+            ModbusCrc.Append([0x11, 0x05, 0x00, 0xAC, 0xFF, 0x00]),
+            frame);
+    }
+
+    [Fact]
+    public void WriteSingleCoilOffUsesZeros()
+    {
+        byte[] frame = RtuFramer.BuildWriteSingleCoilRequest(0x11, 0x00AC, on: false);
+
+        Assert.Equal(
+            ModbusCrc.Append([0x11, 0x05, 0x00, 0xAC, 0x00, 0x00]),
+            frame);
+    }
+
+    [Fact]
+    public void WriteSingleRegisterCarriesTheValueBigEndian()
+    {
+        byte[] frame = RtuFramer.BuildWriteSingleRegisterRequest(0x11, 0x0001, 0x0003);
+
+        Assert.Equal(
+            ModbusCrc.Append([0x11, 0x06, 0x00, 0x01, 0x00, 0x03]),
+            frame);
+    }
+
+    [Fact]
+    public void WriteMultipleRegistersCarriesQuantityAndByteCount()
+    {
+        byte[] frame = RtuFramer.BuildWriteMultipleRegistersRequest(
+            0x11, 0x0001, [0x000A, 0x0102]);
+
+        Assert.Equal(
+            ModbusCrc.Append([0x11, 0x10, 0x00, 0x01, 0x00, 0x02, 0x04, 0x00, 0x0A, 0x01, 0x02]),
+            frame);
+    }
+
+    [Fact]
+    public void WriteMultipleRegistersRejectsAnEmptyArray()
+    {
+        Assert.Throws<ArgumentException>(
+            () => RtuFramer.BuildWriteMultipleRegistersRequest(0x11, 0, []));
+    }
+
+    [Fact]
+    public void ParseWriteResponseAcceptsAValidEcho()
+    {
+        byte[] frame = ModbusCrc.Append([0x11, 0x06, 0x00, 0x01, 0x00, 0x03]);
+
+        RtuFramer.ParseWriteResponse(frame, 0x11, FunctionCode.WriteSingleRegister, 0x0001);
+    }
+
+    [Fact]
+    public void ParseWriteResponseThrowsOnBadCrc()
+    {
+        byte[] frame = ModbusCrc.Append([0x11, 0x06, 0x00, 0x01, 0x00, 0x03]);
+        frame[^1] ^= 0xFF;
+
+        Assert.Throws<ModbusCrcException>(() =>
+            RtuFramer.ParseWriteResponse(frame, 0x11, FunctionCode.WriteSingleRegister, 0x0001));
+    }
+
+    [Fact]
+    public void ParseWriteResponseSurfacesAnExceptionResponse()
+    {
+        byte[] frame = ModbusCrc.Append([0x11, 0x86, 0x02]);
+
+        var error = Assert.Throws<ModbusExceptionResponseException>(() =>
+            RtuFramer.ParseWriteResponse(frame, 0x11, FunctionCode.WriteSingleRegister, 0x0001));
+
+        Assert.Equal(ModbusExceptionCode.IllegalDataAddress, error.Code);
+    }
+
+    [Fact]
+    public void ParseWriteResponseThrowsWhenTheEchoedAddressDiffers()
+    {
+        byte[] frame = ModbusCrc.Append([0x11, 0x06, 0x00, 0x09, 0x00, 0x03]);
+
+        Assert.Throws<ModbusFramingException>(() =>
+            RtuFramer.ParseWriteResponse(frame, 0x11, FunctionCode.WriteSingleRegister, 0x0001));
+    }
+
+    [Fact]
+    public void ParseWriteResponseThrowsWhenTheSlaveIdDiffers()
+    {
+        byte[] frame = ModbusCrc.Append([0x12, 0x06, 0x00, 0x01, 0x00, 0x03]);
+
+        Assert.Throws<ModbusFramingException>(() =>
+            RtuFramer.ParseWriteResponse(frame, 0x11, FunctionCode.WriteSingleRegister, 0x0001));
+    }
+
+    [Fact]
+    public void ParseWriteResponseThrowsWhenTheFunctionCodeDiffers()
+    {
+        byte[] frame = ModbusCrc.Append([0x11, 0x05, 0x00, 0x01, 0x00, 0x03]);
+
+        Assert.Throws<ModbusFramingException>(() =>
+            RtuFramer.ParseWriteResponse(frame, 0x11, FunctionCode.WriteSingleRegister, 0x0001));
+    }
+}
+```
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `dotnet test --filter RtuFramerWriteTests`
+Expected: FAIL, the builders do not exist.
+
+- [ ] **Step 3: Add the framer methods**
+
+Append to `src/EsModbus.Core/Protocol/RtuFramer.cs`, inside the existing class:
+
+```csharp
+    public static byte[] BuildWriteSingleCoilRequest(byte slaveId, ushort address, bool on)
+    {
+        Span<byte> payload = stackalloc byte[6];
+        payload[0] = slaveId;
+        payload[1] = (byte)FunctionCode.WriteSingleCoil;
+        BinaryPrimitives.WriteUInt16BigEndian(payload[2..4], address);
+        // The protocol encodes a coil as 0xFF00 for on and 0x0000 for off;
+        // any other value is undefined.
+        BinaryPrimitives.WriteUInt16BigEndian(payload[4..6], on ? (ushort)0xFF00 : (ushort)0x0000);
+
+        return ModbusCrc.Append(payload);
+    }
+
+    public static byte[] BuildWriteSingleRegisterRequest(byte slaveId, ushort address, ushort value)
+    {
+        Span<byte> payload = stackalloc byte[6];
+        payload[0] = slaveId;
+        payload[1] = (byte)FunctionCode.WriteSingleRegister;
+        BinaryPrimitives.WriteUInt16BigEndian(payload[2..4], address);
+        BinaryPrimitives.WriteUInt16BigEndian(payload[4..6], value);
+
+        return ModbusCrc.Append(payload);
+    }
+
+    public static byte[] BuildWriteMultipleRegistersRequest(
+        byte slaveId,
+        ushort address,
+        ushort[] registers)
+    {
+        if (registers.Length == 0)
+        {
+            throw new ArgumentException("At least one register is required.", nameof(registers));
+        }
+
+        byte byteCount = (byte)(registers.Length * 2);
+        byte[] payload = new byte[7 + byteCount];
+        payload[0] = slaveId;
+        payload[1] = (byte)FunctionCode.WriteMultipleRegisters;
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(2, 2), address);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(4, 2), (ushort)registers.Length);
+        payload[6] = byteCount;
+
+        for (int i = 0; i < registers.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(7 + (i * 2), 2), registers[i]);
+        }
+
+        return ModbusCrc.Append(payload);
+    }
+
+    /// <summary>
+    /// Validates a write response. Throws on any fault; returns silently on success.
+    /// The echoed address is checked because a slave answering about a different
+    /// register than the one written is an addressing fault, and accepting it
+    /// would report a write as successful that landed somewhere else.
+    /// </summary>
+    public static void ParseWriteResponse(
+        ReadOnlySpan<byte> frame,
+        byte expectedSlaveId,
+        FunctionCode expectedFunctionCode,
+        ushort expectedAddress)
+    {
+        if (frame.Length < 5)
+        {
+            throw new ModbusFramingException(
+                $"Write response frame is {frame.Length} bytes, too short to be valid.");
+        }
+
+        if (!ModbusCrc.IsValid(frame))
+        {
+            throw new ModbusCrcException("Write response CRC did not match.");
+        }
+
+        if (frame[0] != expectedSlaveId)
+        {
+            throw new ModbusFramingException(
+                $"Write response came from slave {frame[0]}, expected {expectedSlaveId}.");
+        }
+
+        if (IsExceptionFunctionCode(frame[1]))
+        {
+            throw new ModbusExceptionResponseException((ModbusExceptionCode)frame[2]);
+        }
+
+        if (frame[1] != (byte)expectedFunctionCode)
+        {
+            throw new ModbusFramingException(
+                $"Write response function code was 0x{frame[1]:X2}, " +
+                $"expected 0x{(byte)expectedFunctionCode:X2}.");
+        }
+
+        if (frame.Length < 8)
+        {
+            throw new ModbusFramingException(
+                $"Write response frame is {frame.Length} bytes, expected 8.");
+        }
+
+        ushort echoedAddress = BinaryPrimitives.ReadUInt16BigEndian(frame.Slice(2, 2));
+
+        if (echoedAddress != expectedAddress)
+        {
+            throw new ModbusFramingException(
+                $"Write response echoed address {echoedAddress}, expected {expectedAddress}.");
+        }
+    }
+```
+
+- [ ] **Step 4: Run the framer tests**
+
+Run: `dotnet test --filter RtuFramerWriteTests`
+Expected: PASS, 11 tests.
+
+- [ ] **Step 5: Write the failing client tests**
+
+`tests/EsModbus.Core.Tests/Protocol/ModbusRtuClientWriteTests.cs`:
+
+```csharp
+using EsModbus.Core.Protocol;
+using EsModbus.Core.Tests.Transport;
+
+namespace EsModbus.Core.Tests.Protocol;
+
+public class ModbusRtuClientWriteTests
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromMilliseconds(50);
+
+    private static ModbusRtuClient CreateClient(FakeSerialTransport transport)
+    {
+        transport.Open();
+        return new ModbusRtuClient(transport, Timeout);
+    }
+
+    [Fact]
+    public void WriteSingleRegisterSendsTheCorrectFrame()
+    {
+        var transport = new FakeSerialTransport();
+        transport.EnqueueResponse(ModbusCrc.Append([0x11, 0x06, 0x00, 0x01, 0x00, 0x03]));
+        ModbusRtuClient client = CreateClient(transport);
+
+        client.WriteSingleRegister(0x11, 0x0001, 0x0003);
+
+        Assert.Equal(
+            RtuFramer.BuildWriteSingleRegisterRequest(0x11, 0x0001, 0x0003),
+            Assert.Single(transport.Written));
+    }
+
+    [Fact]
+    public void WriteSingleCoilSendsTheCorrectFrame()
+    {
+        var transport = new FakeSerialTransport();
+        transport.EnqueueResponse(ModbusCrc.Append([0x11, 0x05, 0x00, 0xAC, 0xFF, 0x00]));
+        ModbusRtuClient client = CreateClient(transport);
+
+        client.WriteSingleCoil(0x11, 0x00AC, on: true);
+
+        Assert.Equal(
+            RtuFramer.BuildWriteSingleCoilRequest(0x11, 0x00AC, on: true),
+            Assert.Single(transport.Written));
+    }
+
+    [Fact]
+    public void WriteMultipleRegistersSendsTheCorrectFrame()
+    {
+        var transport = new FakeSerialTransport();
+        transport.EnqueueResponse(ModbusCrc.Append([0x11, 0x10, 0x00, 0x01, 0x00, 0x02]));
+        ModbusRtuClient client = CreateClient(transport);
+
+        client.WriteMultipleRegisters(0x11, 0x0001, [0x000A, 0x0102]);
+
+        Assert.Equal(
+            RtuFramer.BuildWriteMultipleRegistersRequest(0x11, 0x0001, [0x000A, 0x0102]),
+            Assert.Single(transport.Written));
+    }
+
+    [Fact]
+    public void AWriteSurfacesAnExceptionResponse()
+    {
+        var transport = new FakeSerialTransport();
+        transport.EnqueueResponse(ModbusCrc.Append([0x11, 0x86, 0x02]));
+        ModbusRtuClient client = CreateClient(transport);
+
+        var error = Assert.Throws<ModbusExceptionResponseException>(
+            () => client.WriteSingleRegister(0x11, 0x0001, 0x0003));
+
+        Assert.Equal(ModbusExceptionCode.IllegalDataAddress, error.Code);
+    }
+
+    [Fact]
+    public void AWriteThrowsTimeoutWhenNothingArrives()
+    {
+        var transport = new FakeSerialTransport();
+        transport.EnqueueTimeout();
+        ModbusRtuClient client = CreateClient(transport);
+
+        Assert.Throws<ModbusTimeoutException>(
+            () => client.WriteSingleRegister(0x11, 0x0001, 0x0003));
+    }
+
+    [Fact]
+    public void AWriteThrowsTimeoutOnATruncatedEcho()
+    {
+        var transport = new FakeSerialTransport();
+        transport.EnqueueResponse([0x11, 0x06, 0x00, 0x01]);
+        ModbusRtuClient client = CreateClient(transport);
+
+        Assert.Throws<ModbusTimeoutException>(
+            () => client.WriteSingleRegister(0x11, 0x0001, 0x0003));
+    }
+
+    [Fact]
+    public void AWriteRejectsAnEchoForADifferentAddress()
+    {
+        var transport = new FakeSerialTransport();
+        transport.EnqueueResponse(ModbusCrc.Append([0x11, 0x06, 0x00, 0x09, 0x00, 0x03]));
+        ModbusRtuClient client = CreateClient(transport);
+
+        Assert.Throws<ModbusFramingException>(
+            () => client.WriteSingleRegister(0x11, 0x0001, 0x0003));
+    }
+}
+```
+
+- [ ] **Step 6: Run them to verify they fail**
+
+Run: `dotnet test --filter ModbusRtuClientWriteTests`
+Expected: FAIL, the write methods do not exist.
+
+- [ ] **Step 7: Add the client methods**
+
+Append to `src/EsModbus.Core/Protocol/ModbusRtuClient.cs`, inside the existing class:
+
+```csharp
+    private const int WriteResponseLength = 8;
+
+    public void WriteSingleCoil(byte slaveId, ushort address, bool on) =>
+        WriteTransact(
+            RtuFramer.BuildWriteSingleCoilRequest(slaveId, address, on),
+            slaveId,
+            FunctionCode.WriteSingleCoil,
+            address);
+
+    public void WriteSingleRegister(byte slaveId, ushort address, ushort value) =>
+        WriteTransact(
+            RtuFramer.BuildWriteSingleRegisterRequest(slaveId, address, value),
+            slaveId,
+            FunctionCode.WriteSingleRegister,
+            address);
+
+    public void WriteMultipleRegisters(byte slaveId, ushort address, ushort[] registers) =>
+        WriteTransact(
+            RtuFramer.BuildWriteMultipleRegistersRequest(slaveId, address, registers),
+            slaveId,
+            FunctionCode.WriteMultipleRegisters,
+            address);
+
+    private void WriteTransact(
+        byte[] request,
+        byte slaveId,
+        FunctionCode functionCode,
+        ushort address)
+    {
+        transport.DiscardBuffers();
+        transport.Write(request);
+
+        // A write response is a fixed 8 bytes, but an exception response is 5,
+        // so the header decides how much more to read — same shape as a read.
+        byte[] header = ReadExactly(HeaderLength);
+
+        byte[] rest = RtuFramer.IsExceptionFunctionCode(header[1])
+            ? ReadExactly(ExceptionFrameLength - HeaderLength)
+            : ReadExactly(WriteResponseLength - HeaderLength);
+
+        RtuFramer.ParseWriteResponse([.. header, .. rest], slaveId, functionCode, address);
+    }
+```
+
+- [ ] **Step 8: Run the client tests and the full suite**
+
+Run: `dotnet test --filter ModbusRtuClientWriteTests`
+Expected: PASS, 7 tests.
+
+Run: `dotnet test`
+Expected: PASS, all tests. Build at zero warnings.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add src/EsModbus.Core/Protocol tests/EsModbus.Core.Tests/Protocol
+git commit -m "feat: add Modbus write transactions for FC 05, 06 and 16"
+```
+
+---
