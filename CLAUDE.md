@@ -2,7 +2,15 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Commands
+## Language
+
+Chat with the user in **Turkish**. Everything else stays in **English**: code,
+identifiers, code comments, commit messages, documentation, specs, plans, test
+names, log messages and any string that ships in the product.
+
+The split is deliberate. Conversation is between the user and the assistant;
+everything else has an audience that may not read Turkish — future
+contributors, reviewers, and the field technicians reading a log line.
 
 ```powershell
 dotnet build                              # build everything
