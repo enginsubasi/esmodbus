@@ -203,6 +203,7 @@ public sealed partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(Trend));
 
         services.Engine!.TagsChanged += OnTagsChanged;
+        services.Engine.WriteCompleted += OnWriteCompleted;
 
         foreach (ChannelHandle handle in services.Engine.Channels)
         {
@@ -239,13 +240,24 @@ public sealed partial class MainViewModel : ObservableObject
         services.Engine.Start();
         timer.Start();
         IsRunning = true;
+
+        // The status bar is the line a technician actually glances at. Leaving it
+        // on "Opened 'demo'." after Start says nothing about whether the engine is
+        // running, which is the one thing they pressed the button to find out.
+        StatusMessage = $"Polling {services.Engine.Channels.Count} channel(s).";
     }
 
     [RelayCommand]
     public void Stop()
     {
         timer.Stop();
-        services.Engine?.Stop();
+
+        if (services.Engine is not null)
+        {
+            services.Engine.Stop();
+            StatusMessage = "Stopped.";
+        }
+
         IsRunning = false;
     }
 
@@ -421,6 +433,34 @@ public sealed partial class MainViewModel : ObservableObject
         {
             Log.Write(LogLevel.Warning, row.DeviceName, $"Write refused: {queued.Reason}");
         }
+    }
+
+    /// <summary>
+    /// Closes the loop the operator is waiting on. Without this the status bar
+    /// still reads "Write queued" long after the write failed, and a write that
+    /// never landed looks exactly like one that did.
+    /// </summary>
+    private void OnWriteCompleted(object? sender, WriteCompletedEventArgs e)
+    {
+        // Logged from the worker thread: LogSink is thread-safe and marshals once,
+        // in one place. Only the status bar needs the UI thread.
+        string detail = e.Outcome switch
+        {
+            WriteOutcome.Written when e.ReadBackValue.Length == 0 =>
+                $"{e.TagName} = {e.SentValue} sent but not confirmed ({e.Reason}).",
+            WriteOutcome.Written when e.ReadBackValue != e.SentValue =>
+                $"{e.TagName} = {e.SentValue} sent, device now reads {e.ReadBackValue}.",
+            WriteOutcome.Written => $"{e.TagName} = {e.ReadBackValue} confirmed.",
+            WriteOutcome.Rejected => $"{e.TagName} refused: {e.Reason}",
+            _ => $"{e.TagName} write failed: {e.Reason}",
+        };
+
+        Log.Write(
+            e.Outcome == WriteOutcome.Written ? LogLevel.Info : LogLevel.Warning,
+            e.DeviceInstanceId,
+            detail);
+
+        uiDispatcher.BeginInvoke(() => StatusMessage = detail);
     }
 
     private static bool? ShowConfirmWriteWindow(ConfirmWriteViewModel viewModel) =>

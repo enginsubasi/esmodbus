@@ -14,6 +14,13 @@ public sealed partial class WorkspaceEditorViewModel : ObservableObject
     private readonly WorkspaceStore store;
     private readonly ProfileStore profiles;
 
+    /// <summary>
+    /// The name the open workspace was loaded under, so Save can tell an ordinary
+    /// re-save from a rename onto a name someone else already owns. Null for a
+    /// workspace that has never been saved.
+    /// </summary>
+    private string? loadedName;
+
     [ObservableProperty]
     private Workspace? current;
 
@@ -116,6 +123,7 @@ public sealed partial class WorkspaceEditorViewModel : ObservableObject
     public void NewWorkspace()
     {
         Current = new Workspace { Name = $"workspace-{DateTime.Now:yyyyMMdd-HHmm}" };
+        loadedName = null;
         Channels.Clear();
         Devices.Clear();
         StatusMessage = "New workspace created. Add a channel, then Save.";
@@ -130,6 +138,7 @@ public sealed partial class WorkspaceEditorViewModel : ObservableObject
         }
 
         Current = store.Load(SelectedWorkspaceName);
+        loadedName = Current.Name;
         Channels.Clear();
         Devices.Clear();
 
@@ -220,7 +229,23 @@ public sealed partial class WorkspaceEditorViewModel : ObservableObject
             return;
         }
 
+        // 'Demo' and 'demo' are the SAME file on NTFS, so saving one silently
+        // destroyed the other - a whole site configuration gone with no warning
+        // and no way back. Refused unless this is the workspace that was loaded,
+        // which is an ordinary re-save of itself.
+        bool isRename = !string.Equals(loadedName, Current.Name, StringComparison.Ordinal);
+
+        if (isRename && WorkspaceNames.Any(name =>
+                string.Equals(name, Current.Name, StringComparison.OrdinalIgnoreCase)))
+        {
+            StatusMessage =
+                $"A workspace named '{Current.Name}' already exists (names are not " +
+                "case-sensitive on disk). Choose a different name.";
+            return;
+        }
+
         store.Save(Current);
+        loadedName = Current.Name;
 
         // OrdinalIgnoreCase, not Contains' default ordinal comparer: a workspace
         // named 'Demo' and one already listed as 'demo' are the SAME file on

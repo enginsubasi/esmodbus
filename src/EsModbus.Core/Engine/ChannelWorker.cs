@@ -107,6 +107,12 @@ public sealed class ChannelWorker : IDisposable
 
     public event EventHandler<ChannelStateChangedEventArgs>? StateChanged;
 
+    /// <summary>
+    /// Raised once per write attempt, on the worker thread and outside every lock,
+    /// under the same contract as <see cref="StateChanged"/>.
+    /// </summary>
+    public event EventHandler<WriteCompletedEventArgs>? WriteCompleted;
+
     public IReadOnlyList<TagKey> TagKeys => tagKeys;
 
     public void Start()
@@ -405,6 +411,9 @@ public sealed class ChannelWorker : IDisposable
                 string.Empty,
                 WriteOutcome.Failed,
                 reason));
+
+            RaiseWriteCompleted(
+                request, WriteOutcome.Failed, string.Empty, string.Empty, reason);
         }
     }
 
@@ -467,47 +476,56 @@ public sealed class ChannelWorker : IDisposable
             ModbusRtuClient active = client
                 ?? throw new IOException("Channel has no open client.");
 
-            if (TagValueEncoder.RequiresReadModifyWrite(request.Tag))
+            // Retried on timeout, CRC and framing faults exactly like a read, and
+            // for the same reason: a marginal bus should not lose a setpoint that a
+            // second attempt would land. Safe to repeat because FC 05, 06 and 16
+            // are idempotent - the same frame twice leaves the same register value.
+            // An exception response breaks out immediately: the slave rejected the
+            // request itself, so repeating it is pure bus noise.
+            bool sent = false;
+
+            for (int attempt = 0; attempt < Math.Max(1, config.RetryCount) && !sent; attempt++)
             {
-                // Modbus RTU is single-master and this application is the master, so
-                // nothing else initiates traffic between this read and its write, and
-                // no poll is interleaved. The residual hazard is the device changing
-                // another bit of the register in that window; the audit row records
-                // the whole register before and after so a clobbered bit is visible.
-                ushort[] current = active.ReadRegisters(
-                    device.SlaveId, request.Tag.FunctionCode, request.Tag.Address, 1);
-
-                oldValue = current[0].ToString(CultureInfo.InvariantCulture);
-
-                ushort modified = TagValueEncoder.ApplyBit(
-                    current[0], request.Tag.BitIndex!.Value, request.Value != 0);
-
-                sentValue = modified.ToString(CultureInfo.InvariantCulture);
-                active.WriteSingleRegister(device.SlaveId, request.Tag.Address, modified);
-            }
-            else
-            {
-                EncodedWrite encoded = TagValueEncoder.Encode(request.Tag, request.Value);
-                sentValue = encoded.RawDisplay;
-
-                switch (encoded.FunctionCode)
+                try
                 {
-                    case FunctionCode.WriteSingleCoil:
-                        active.WriteSingleCoil(device.SlaveId, encoded.Address, encoded.CoilValue);
-                        break;
-                    case FunctionCode.WriteSingleRegister:
-                        active.WriteSingleRegister(
-                            device.SlaveId, encoded.Address, encoded.Registers[0]);
-                        break;
-                    default:
-                        active.WriteMultipleRegisters(
-                            device.SlaveId, encoded.Address, encoded.Registers);
-                        break;
+                    SendWrite(active, device, request, ref oldValue, ref sentValue);
+                    stats.RecordSuccess(device.SlaveId);
+                    sent = true;
+                }
+                catch (ModbusExceptionResponseException exception)
+                {
+                    stats.RecordExceptionResponse(device.SlaveId);
+                    reason = exception.Message;
+                    sleep(interFrameDelay);
+                    break;
+                }
+                catch (ModbusTimeoutException exception)
+                {
+                    stats.RecordTimeout(device.SlaveId);
+                    reason = exception.Message;
+                    sleep(interFrameDelay);
+                }
+                catch (ModbusCrcException exception)
+                {
+                    stats.RecordCrcError(device.SlaveId);
+                    reason = exception.Message;
+                    sleep(interFrameDelay);
+                }
+                catch (ModbusFramingException exception)
+                {
+                    stats.RecordFramingError(device.SlaveId);
+                    reason = exception.Message;
+                    sleep(interFrameDelay);
                 }
             }
 
-            stats.RecordSuccess(device.SlaveId);
+            if (!sent)
+            {
+                return true;
+            }
+
             result = WriteOutcome.Written;
+            reason = string.Empty;
 
             if (request.Tag.Access == TagAccess.WriteOnly)
             {
@@ -538,13 +556,6 @@ public sealed class ChannelWorker : IDisposable
             HandlePortLoss(exception);
             return false;
         }
-        catch (ModbusProtocolException exception)
-        {
-            // Never retried: the slave rejected the request itself.
-            stats.RecordExceptionResponse(device.SlaveId);
-            result = WriteOutcome.Failed;
-            reason = exception.Message;
-        }
         finally
         {
             auditLog?.Record(new AuditEntry(
@@ -562,9 +573,89 @@ public sealed class ChannelWorker : IDisposable
             // Execute. A write path that skipped the 3.5-character silence would
             // reintroduce the bug that was just closed.
             sleep(interFrameDelay);
+
+            RaiseWriteCompleted(request, result, sentValue, readBackValue, reason);
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Raised outside every lock and never allowed to escape: a subscriber
+    /// marshalling to the UI thread would otherwise deadlock this worker, and one
+    /// that throws would take down the poll loop with it.
+    /// </summary>
+    private void RaiseWriteCompleted(
+        WriteRequest request,
+        WriteOutcome outcome,
+        string sentValue,
+        string readBackValue,
+        string reason)
+    {
+        try
+        {
+            WriteCompleted?.Invoke(this, new WriteCompletedEventArgs(
+                request.DeviceInstanceId,
+                request.Tag.Name,
+                outcome,
+                sentValue,
+                readBackValue,
+                reason));
+        }
+        catch
+        {
+            // A broken subscriber is not a reason to stop polling a live bus.
+        }
+    }
+
+    /// <summary>
+    /// One attempt at putting the value on the wire. Called inside the retry loop,
+    /// so a bit tag re-reads its register on every attempt rather than reusing a
+    /// value read before a fault - the register may have moved in between.
+    /// </summary>
+    private void SendWrite(
+        ModbusRtuClient active,
+        DeviceInstance device,
+        WriteRequest request,
+        ref string oldValue,
+        ref string sentValue)
+    {
+        if (TagValueEncoder.RequiresReadModifyWrite(request.Tag))
+        {
+            // Modbus RTU is single-master and this application is the master, so
+            // nothing else initiates traffic between this read and its write, and
+            // no poll is interleaved. The residual hazard is the device changing
+            // another bit of the register in that window; the audit row records
+            // the whole register before and after so a clobbered bit is visible.
+            ushort[] current = active.ReadRegisters(
+                device.SlaveId, request.Tag.FunctionCode, request.Tag.Address, 1);
+
+            oldValue = current[0].ToString(CultureInfo.InvariantCulture);
+
+            ushort modified = TagValueEncoder.ApplyBit(
+                current[0], request.Tag.BitIndex!.Value, request.Value != 0);
+
+            sentValue = modified.ToString(CultureInfo.InvariantCulture);
+            active.WriteSingleRegister(device.SlaveId, request.Tag.Address, modified);
+
+            return;
+        }
+
+        EncodedWrite encoded = TagValueEncoder.Encode(request.Tag, request.Value);
+        sentValue = encoded.RawDisplay;
+
+        switch (encoded.FunctionCode)
+        {
+            case FunctionCode.WriteSingleCoil:
+                active.WriteSingleCoil(device.SlaveId, encoded.Address, encoded.CoilValue);
+                break;
+            case FunctionCode.WriteSingleRegister:
+                active.WriteSingleRegister(device.SlaveId, encoded.Address, encoded.Registers[0]);
+                break;
+            default:
+                active.WriteMultipleRegisters(device.SlaveId, encoded.Address, encoded.Registers);
+                break;
+        }
     }
 
     /// <summary>
