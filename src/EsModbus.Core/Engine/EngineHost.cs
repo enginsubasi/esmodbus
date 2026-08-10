@@ -1,8 +1,10 @@
+using EsModbus.Core.Audit;
 using EsModbus.Core.Diagnostics;
 using EsModbus.Core.Historian;
 using EsModbus.Core.Profiles;
 using EsModbus.Core.Time;
 using EsModbus.Core.Transport;
+using EsModbus.Core.Validation;
 using EsModbus.Core.Values;
 using EsModbus.Core.Workspaces;
 
@@ -33,9 +35,13 @@ public sealed record ChannelHandle(string Id, ChannelWorker Worker, ChannelStats
 public sealed class EngineHost : IDisposable
 {
     private readonly IHistorian historian;
+    private readonly IAuditLog? auditLog;
     private readonly IClock clock;
     private readonly EngineHostOptions options;
     private readonly List<ChannelHandle> channels = [];
+
+    private readonly Dictionary<string, ChannelWorker> workersByDevice =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly object gate = new();
     private readonly HashSet<TagKey> pending = [];
 
@@ -47,11 +53,13 @@ public sealed class EngineHost : IDisposable
         IHistorian historian,
         IClock clock,
         EngineHostOptions options,
-        Func<ChannelConfig, ISerialTransport>? transportFactory = null)
+        Func<ChannelConfig, ISerialTransport>? transportFactory = null,
+        IAuditLog? auditLog = null)
     {
         this.historian = historian;
         this.clock = clock;
         this.options = options;
+        this.auditLog = auditLog;
 
         Cache = new TagCache();
         Trend = new TrendBuffer(options.TrendWindow, options.MaxTrendSamplesPerTag);
@@ -66,9 +74,19 @@ public sealed class EngineHost : IDisposable
         {
             var stats = new ChannelStats();
             var worker = new ChannelWorker(
-                config, profiles, () => factory(config), Cache, stats, clock);
+                config, profiles, () => factory(config), Cache, stats, clock,
+                auditLog: auditLog);
 
             channels.Add(new ChannelHandle(config.Id, worker, stats));
+
+            // Writes are addressed by device, not by channel, so the routing table
+            // is built here rather than searched on every write. OrdinalIgnoreCase
+            // matches WorkspaceValidator, which rejects device ids colliding under
+            // that comparer - so no two devices can contend for one slot.
+            foreach (DeviceInstance device in config.Devices)
+            {
+                workersByDevice[device.Id] = worker;
+            }
         }
     }
 
@@ -79,6 +97,41 @@ public sealed class EngineHost : IDisposable
     public IReadOnlyList<ChannelHandle> Channels => channels;
 
     public event EventHandler<TagChangedEventArgs>? TagsChanged;
+
+    /// <summary>
+    /// Queues one operator-initiated write on the worker that owns the device.
+    /// Returns the policy verdict; a denial never reaches the wire.
+    /// </summary>
+    public WriteCheck Write(string deviceInstanceId, TagDefinition tag, double value)
+    {
+        // The UI-side gate. ChannelWorker runs the same check again immediately
+        // before building the frame - one implementation, two callers, so the two
+        // cannot drift into disagreeing about what is allowed.
+        WriteCheck check = WritePolicy.Check(tag, value);
+
+        if (!check.Allowed)
+        {
+            return check;
+        }
+
+        if (!workersByDevice.TryGetValue(deviceInstanceId, out ChannelWorker? worker))
+        {
+            // A reason, not an exception: faults are observable state, never
+            // something thrown into the UI.
+            return WriteCheck.Deny(
+                $"Device '{deviceInstanceId}' is not on any enabled channel.");
+        }
+
+        worker.EnqueueWrite(new WriteRequest
+        {
+            DeviceInstanceId = deviceInstanceId,
+            Tag = tag,
+            Value = value,
+            EnqueuedUtc = clock.UtcNow,
+        });
+
+        return WriteCheck.Ok();
+    }
 
     public void Start()
     {
@@ -142,6 +195,7 @@ public sealed class EngineHost : IDisposable
         }
 
         historian.Dispose();
+        auditLog?.Dispose();
     }
 
     private void OnCacheChanged(object? sender, TagChangedEventArgs e)
