@@ -38,11 +38,11 @@ public class ChannelWorkerWriteExecutionTests
         PollGroup = "default",
     };
 
-    private static ChannelConfig Config() => new()
+    private static ChannelConfig Config(int retryCount = 1) => new()
     {
         Id = "bus-1",
         Serial = new SerialSettings { PortName = "COM9" },
-        RetryCount = 1,
+        RetryCount = retryCount,
         Devices =
         [
             new DeviceInstance
@@ -71,12 +71,15 @@ public class ChannelWorkerWriteExecutionTests
 
         public TagDefinition Tag { get; init; } = WritableTag();
 
+        /// <summary>One attempt by default, matching the channel default of 1.</summary>
+        public int RetryCount { get; init; } = 1;
+
         public FakeSerialTransport Transport => Transports[0];
 
         public AuditEntry LastEntry => Audit.Entries[^1];
 
         public ChannelWorker Create() => new(
-            Config(),
+            Config(RetryCount),
             new Dictionary<string, DeviceProfile>
             {
                 ["p"] = new()
@@ -284,6 +287,60 @@ public class ChannelWorkerWriteExecutionTests
     }
 
     [Fact]
+    public void ATimedOutWriteIsRetriedAndCanStillSucceed()
+    {
+        var harness = new Harness { RetryCount = 3 };
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueTimeout();              // first attempt lost
+        harness.Transport.EnqueueResponse(WriteEcho(238)); // retry lands
+        harness.Transport.EnqueueResponse(ReadEcho(238));
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        // Spec: a timeout is retried per the channel's RetryCount, exactly like a
+        // read. Without the retry a marginal bus loses setpoints the read path
+        // would have recovered.
+        Assert.Equal(2, harness.Transport.Written.Count(frame => frame[1] == 0x06));
+        Assert.Equal(WriteOutcome.Written, harness.LastEntry.Result);
+    }
+
+    [Fact]
+    public void AnExceptionResponseToAWriteIsNeverRetried()
+    {
+        var harness = new Harness { RetryCount = 3 };
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(ExceptionEcho());
+        harness.Transport.EnqueueResponse(WriteEcho(238)); // would be taken by a retry
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        // The slave rejected the request itself; repeating it is pure bus noise.
+        Assert.Single(harness.Transport.Written.Where(frame => frame[1] == 0x06));
+        Assert.Equal(WriteOutcome.Failed, harness.LastEntry.Result);
+    }
+
+    [Fact]
+    public void AWriteTimeoutIsCountedAsATimeoutNotAnExceptionResponse()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueTimeout();
+        harness.Transport.EnqueueTimeout();
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        // Channel Health is a diagnostic a technician trusts to tell cabling
+        // faults from a device refusing a request. Filing every write fault under
+        // "exception response" makes it lie about which one they are looking at.
+        StatsSnapshot counters = harness.Stats.PerSlave()[1];
+        Assert.True(counters.Timeouts > 0, "timeout was not counted");
+        Assert.Equal(0, counters.ExceptionResponses);
+    }
+
+    [Fact]
     public void AWriteAbandonedOnADisconnectedChannelIsAuditedAsFailed()
     {
         var harness = new Harness();
@@ -296,6 +353,59 @@ public class ChannelWorkerWriteExecutionTests
         Assert.Equal(WriteOutcome.Failed, entry.Result);
         Assert.Equal(string.Empty, entry.SentValue);
         Assert.Contains("disconnected", entry.Reason);
+    }
+
+    [Fact]
+    public void EveryWriteOutcomeRaisesWriteCompleted()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Settled();
+        List<WriteCompletedEventArgs> raised = [];
+        worker.WriteCompleted += (_, e) => raised.Add(e);
+
+        harness.Transport.EnqueueResponse(WriteEcho(238));
+        harness.Transport.EnqueueResponse(ReadEcho(100)); // device clamped
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        // Without this the operator is told "queued" and never told anything else,
+        // so a write that never landed looks exactly like one that did.
+        WriteCompletedEventArgs done = Assert.Single(raised);
+        Assert.Equal(WriteOutcome.Written, done.Outcome);
+        Assert.Equal("238", done.SentValue);
+        Assert.Equal("100", done.ReadBackValue);
+        Assert.Equal("setpoint", done.TagName);
+    }
+
+    [Fact]
+    public void AWriteAbandonedWhileDisconnectedAlsoRaisesWriteCompleted()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create();
+        List<WriteCompletedEventArgs> raised = [];
+        worker.WriteCompleted += (_, e) => raised.Add(e);
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce(); // never connected
+
+        Assert.Equal(WriteOutcome.Failed, Assert.Single(raised).Outcome);
+    }
+
+    [Fact]
+    public void AThrowingWriteCompletedSubscriberDoesNotStopTheWorker()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Settled();
+        worker.WriteCompleted += (_, _) => throw new InvalidOperationException("boom");
+
+        harness.Transport.EnqueueResponse(WriteEcho(238));
+        harness.Transport.EnqueueResponse(ReadEcho(238));
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+
+        // A broken subscriber is not a reason to stop polling a live bus.
+        worker.RunOnce();
+
+        Assert.Equal(WriteOutcome.Written, harness.LastEntry.Result);
     }
 
     [Fact]

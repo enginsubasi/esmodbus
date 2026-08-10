@@ -81,6 +81,7 @@ public sealed class EngineHost : IDisposable
                 config, profiles, () => factory(config), Cache, stats, clock,
                 auditLog: auditLog, user: user);
 
+            worker.WriteCompleted += OnWriteCompleted;
             channels.Add(new ChannelHandle(config.Id, worker, stats));
 
             // Writes are addressed by device, not by channel, so the routing table
@@ -101,6 +102,13 @@ public sealed class EngineHost : IDisposable
     public IReadOnlyList<ChannelHandle> Channels => channels;
 
     public event EventHandler<TagChangedEventArgs>? TagsChanged;
+
+    /// <summary>
+    /// Every write attempt on every channel, so the UI can tell the operator what
+    /// became of a value they sent. Raised on a worker thread, unbatched: writes
+    /// are rare, and each one is a deliberate act somebody is waiting on.
+    /// </summary>
+    public event EventHandler<WriteCompletedEventArgs>? WriteCompleted;
 
     /// <summary>
     /// The pre-flight gate, for a caller that wants to reject a value before
@@ -247,12 +255,16 @@ public sealed class EngineHost : IDisposable
 
         foreach (ChannelHandle handle in channels)
         {
+            handle.Worker.WriteCompleted -= OnWriteCompleted;
             handle.Worker.Dispose();
         }
 
         historian.Dispose();
         auditLog?.Dispose();
     }
+
+    private void OnWriteCompleted(object? sender, WriteCompletedEventArgs e) =>
+        WriteCompleted?.Invoke(this, e);
 
     private void OnCacheChanged(object? sender, TagChangedEventArgs e)
     {
