@@ -35,6 +35,15 @@ public sealed class ChannelWorker : IDisposable
     private readonly TimeSpan interFrameDelay;
     private readonly TimeSpan responseTimeout;
 
+    /// <summary>
+    /// A burst of writes must not stop the bus reading anything, so the worker
+    /// drains at most this many per tick and then polls regardless.
+    /// </summary>
+    public const int MaxWritesPerTick = 4;
+
+    private readonly object writeGate = new();
+    private readonly Queue<WriteRequest> writeQueue = new();
+
     private readonly object stateGate = new();
 
     private ISerialTransport? transport;
@@ -201,11 +210,24 @@ public sealed class ChannelWorker : IDisposable
             return TryConnect();
         }
 
+        // Writes drain first: an operator pressing send should not wait behind a
+        // poll cycle. The cap is what stops that from starving monitoring.
+        List<WriteRequest> writes = TakeWrites();
+
+        foreach (WriteRequest request in writes)
+        {
+            if (!ExecuteWrite(request))
+            {
+                // The port vanished; abandon the rest of this tick.
+                return true;
+            }
+        }
+
         IReadOnlyList<string> due = scheduler.TakeDue();
 
         if (due.Count == 0)
         {
-            return false;
+            return writes.Count > 0;
         }
 
         foreach (string key in due)
@@ -315,6 +337,103 @@ public sealed class ChannelWorker : IDisposable
                 scheduler.Register(key, TimeSpan.FromMilliseconds(intervalMs));
             }
         }
+    }
+
+    public int PendingWriteCount
+    {
+        get
+        {
+            lock (writeGate)
+            {
+                return writeQueue.Count;
+            }
+        }
+    }
+
+    /// <summary>Called from the UI thread while the worker thread drains.</summary>
+    public void EnqueueWrite(WriteRequest request)
+    {
+        lock (writeGate)
+        {
+            writeQueue.Enqueue(request);
+        }
+    }
+
+    private List<WriteRequest> TakeWrites()
+    {
+        List<WriteRequest> taken = [];
+
+        lock (writeGate)
+        {
+            while (taken.Count < MaxWritesPerTick && writeQueue.Count > 0)
+            {
+                taken.Add(writeQueue.Dequeue());
+            }
+        }
+
+        return taken;
+    }
+
+    /// <summary>
+    /// Sends one write. Returns false only when the port was lost, which ends the
+    /// tick. Execution semantics — policy, read-back, WriteOnly and bit writes —
+    /// arrive in a later task; this is the queue's drain step and nothing more.
+    /// </summary>
+    private bool ExecuteWrite(WriteRequest request)
+    {
+        ModbusRtuClient active = client ?? throw new IOException("Channel has no open client.");
+
+        // OrdinalIgnoreCase because WorkspaceValidator rejects device ids that
+        // collide under that same comparer, so at most one device can match.
+        DeviceInstance? device = config.Devices.FirstOrDefault(
+            candidate => string.Equals(
+                candidate.Id, request.DeviceInstanceId, StringComparison.OrdinalIgnoreCase));
+
+        if (device is null)
+        {
+            // No device on this channel can satisfy the request. Dropping it is the
+            // only option that does not leave an unroutable write at the head of
+            // the queue forever.
+            return true;
+        }
+
+        try
+        {
+            EncodedWrite encoded = TagValueEncoder.Encode(request.Tag, request.Value);
+
+            switch (encoded.FunctionCode)
+            {
+                case FunctionCode.WriteSingleCoil:
+                    active.WriteSingleCoil(device.SlaveId, encoded.Address, encoded.CoilValue);
+                    break;
+                case FunctionCode.WriteSingleRegister:
+                    active.WriteSingleRegister(device.SlaveId, encoded.Address, encoded.Registers[0]);
+                    break;
+                default:
+                    active.WriteMultipleRegisters(device.SlaveId, encoded.Address, encoded.Registers);
+                    break;
+            }
+
+            stats.RecordSuccess(device.SlaveId);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            HandlePortLoss(exception);
+            return false;
+        }
+        catch (ModbusProtocolException)
+        {
+            stats.RecordFramingError(device.SlaveId);
+        }
+        finally
+        {
+            // On EVERY outcome, matching the fix Phase 1's final review applied to
+            // Execute. A write path that skipped the 3.5-character silence would
+            // reintroduce the bug that was just closed.
+            sleep(interFrameDelay);
+        }
+
+        return true;
     }
 
     private bool TryConnect()
