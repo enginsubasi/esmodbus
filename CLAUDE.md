@@ -126,7 +126,18 @@ Three rules that look like details and are not:
   would deliver a setpoint minutes late to a device whose situation may have
   changed — more dangerous than not writing at all. Do not add replay.
 
-An exception response to a write is never retried, matching the read policy.
+Write faults follow the read policy exactly: a timeout, CRC or framing error is
+retried up to `RetryCount`, an exception response never is. Retrying is safe
+because FC 05, 06 and 16 are idempotent — the same frame twice leaves the same
+register value. Each fault increments its own counter; do not collapse them into
+one, because Channel Health is what a technician reads to tell a cabling fault
+from a device refusing a request.
+
+`ChannelWorker.WriteCompleted` reports every outcome, raised outside all locks
+and swallowing subscriber exceptions, under the same contract as `StateChanged`.
+`EngineHost` re-exposes it and `MainViewModel` puts it in the status bar and the
+log. Without it the operator is told "queued" and never told anything else, and
+a write that never landed looks exactly like one that did.
 
 Every attempt — including rejections — is appended to
 `%AppData%\EsModbus\audit\<yyyyMMdd>.csv`, flushed per row (writes are rare, and
