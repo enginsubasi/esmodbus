@@ -370,9 +370,11 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        // The UI-side gate. EngineHost and ChannelWorker each run the same check
-        // again; this one exists to explain the problem before a dialog appears.
-        WriteCheck check = WritePolicy.Check(row.Definition, value);
+        // Routed through the engine rather than calling WritePolicy directly, so a
+        // value refused here still lands in the audit trail. ChannelWorker runs the
+        // same check again before building the frame; this one exists to explain
+        // the problem before a dialog appears.
+        WriteCheck check = services.Engine.CheckWrite(row.Key.DeviceInstanceId, row.Definition, value);
 
         if (!check.Allowed)
         {
