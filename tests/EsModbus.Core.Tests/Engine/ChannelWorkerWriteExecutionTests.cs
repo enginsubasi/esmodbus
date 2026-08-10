@@ -284,6 +284,21 @@ public class ChannelWorkerWriteExecutionTests
     }
 
     [Fact]
+    public void AWriteAbandonedOnADisconnectedChannelIsAuditedAsFailed()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Create();
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce(); // never connected
+
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Failed, entry.Result);
+        Assert.Equal(string.Empty, entry.SentValue);
+        Assert.Contains("disconnected", entry.Reason);
+    }
+
+    [Fact]
     public void TheInterFrameGapRunsOnEveryWriteOutcome()
     {
         // Denied: nothing reaches the wire, but the gap still runs.

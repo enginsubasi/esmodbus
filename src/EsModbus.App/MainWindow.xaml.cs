@@ -28,4 +28,41 @@ public partial class MainWindow : Window
     {
         (DataContext as ViewModels.MainViewModel)?.Trend?.RenderInto(TrendPlot);
     }
+
+    /// <summary>
+    /// A read-only tag's Value cell never enters edit mode at all. Refusing the
+    /// edit here rather than rejecting it on commit means the operator is never
+    /// invited to type a value that was never going to be accepted.
+    /// </summary>
+    private void OnValueBeginningEdit(
+        object sender, System.Windows.Controls.DataGridBeginningEditEventArgs e)
+    {
+        if (e.Row.Item is ObservableTag tag && !tag.IsWritable)
+        {
+            e.Cancel = true;
+            return;
+        }
+
+        if (e.Row.Item is ObservableTag editing)
+        {
+            // Seed the editor with what is on screen, so a stray Enter re-sends the
+            // current value rather than an empty string.
+            editing.EditValue = editing.DisplayValue == "—" ? string.Empty : editing.DisplayValue;
+        }
+    }
+
+    private void OnValueCellEditEnding(
+        object sender, System.Windows.Controls.DataGridCellEditEndingEventArgs e)
+    {
+        if (e.EditAction != System.Windows.Controls.DataGridEditAction.Commit
+            || e.Row.Item is not ObservableTag tag
+            || DataContext is not MainViewModel viewModel)
+        {
+            return;
+        }
+
+        // Deferred: showing a modal dialog while the DataGrid is still tearing down
+        // its edit state re-enters the grid and leaves the cell stuck in edit mode.
+        Dispatcher.BeginInvoke(() => viewModel.CommitWriteCommand.Execute(tag));
+    }
 }

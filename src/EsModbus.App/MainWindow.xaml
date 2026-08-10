@@ -61,25 +61,44 @@
                 <TabItem Header="Live Values">
                     <DataGrid ItemsSource="{Binding Tags}"
                               AutoGenerateColumns="False"
-                              IsReadOnly="True"
-                              EnableRowVirtualization="True">
+                              IsReadOnly="False"
+                              CanUserAddRows="False"
+                              CanUserDeleteRows="False"
+                              EnableRowVirtualization="True"
+                              BeginningEdit="OnValueBeginningEdit"
+                              CellEditEnding="OnValueCellEditEnding">
                         <DataGrid.Columns>
-                            <DataGridTextColumn Header="Device" Binding="{Binding DeviceName}" Width="140" />
-                            <DataGridTextColumn Header="Tag" Binding="{Binding TagName}" Width="200" />
-                            <DataGridTextColumn Header="Value" Binding="{Binding DisplayValue}" Width="120">
-                                <DataGridTextColumn.ElementStyle>
-                                    <Style TargetType="TextBlock">
-                                        <Setter Property="Foreground"
-                                                Value="{Binding Quality, Converter={StaticResource QualityBrush}}" />
-                                        <Setter Property="HorizontalAlignment" Value="Right" />
-                                    </Style>
-                                </DataGridTextColumn.ElementStyle>
-                            </DataGridTextColumn>
-                            <DataGridTextColumn Header="Unit" Binding="{Binding Unit}" Width="70" />
-                            <DataGridTextColumn Header="Quality" Binding="{Binding Quality}" Width="80" />
+                            <DataGridTextColumn Header="Device" Binding="{Binding DeviceName}" Width="140"
+                                                IsReadOnly="True" />
+                            <DataGridTextColumn Header="Tag" Binding="{Binding TagName}" Width="200"
+                                                IsReadOnly="True" />
+                            <!-- A template column, not a text column: a RelativeSource binding on a
+                                 DataGridColumn cannot resolve, because columns are never in the
+                                 visual tree. Phase 1 shipped that bug twice. -->
+                            <DataGridTemplateColumn Header="Value" Width="120">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding DisplayValue}"
+                                                   HorizontalAlignment="Right"
+                                                   Foreground="{Binding Quality, Converter={StaticResource QualityBrush}}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                <DataGridTemplateColumn.CellEditingTemplate>
+                                    <DataTemplate>
+                                        <!-- PropertyChanged, not the default LostFocus: the edit must
+                                             already be on the view model when CellEditEnding fires. -->
+                                        <TextBox Text="{Binding EditValue, UpdateSourceTrigger=PropertyChanged}"
+                                                 HorizontalContentAlignment="Right" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellEditingTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Header="Unit" Binding="{Binding Unit}" Width="70"
+                                                IsReadOnly="True" />
+                            <DataGridTextColumn Header="Quality" Binding="{Binding Quality}" Width="80"
+                                                IsReadOnly="True" />
                             <DataGridTextColumn Header="Updated (UTC)"
                                                 Binding="{Binding TimestampUtc, StringFormat=HH:mm:ss}"
-                                                Width="110" />
+                                                Width="110" IsReadOnly="True" />
                         </DataGrid.Columns>
                     </DataGrid>
                 </TabItem>

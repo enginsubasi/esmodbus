@@ -149,6 +149,7 @@ public sealed class EngineHost : IDisposable
         }
 
         historian.Flush();
+        auditLog?.Flush();
     }
 
     /// <summary>

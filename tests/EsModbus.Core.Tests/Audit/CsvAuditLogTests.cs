@@ -15,8 +15,30 @@ public sealed class CsvAuditLogTests : IDisposable
 
     private CsvAuditLog Create() => new(root, clock);
 
-    private string[] ReadLines(string day = "20260806") =>
-        File.ReadAllLines(Path.Combine(root, $"{day}.csv"));
+    /// <summary>
+    /// Opens with FileShare.ReadWrite so the file can be read while the log still
+    /// holds it open — which is the whole point of the durability test below, and
+    /// the same access a technician needs while the application is running.
+    /// </summary>
+    private string[] ReadLines(string day = "20260806")
+    {
+        using var stream = new FileStream(
+            Path.Combine(root, $"{day}.csv"),
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite);
+
+        using var reader = new StreamReader(stream);
+
+        List<string> lines = [];
+
+        while (reader.ReadLine() is string line)
+        {
+            lines.Add(line);
+        }
+
+        return [.. lines];
+    }
 
     private static AuditEntry Entry(
         WriteOutcome result = WriteOutcome.Written,
@@ -137,6 +159,20 @@ public sealed class CsvAuditLogTests : IDisposable
         }
 
         Assert.Contains("\"below min, see limits\"", ReadLines()[1]);
+    }
+
+    [Fact]
+    public void ARowIsOnDiskWithoutWaitingForFlushOrDispose()
+    {
+        // Every other test here calls Flush before reading, so none of them could
+        // fail for a row still sitting in the writer's buffer - which is exactly
+        // what happened: the audit file existed and was empty while the app ran.
+        // A record whose purpose is proof must survive the process being killed.
+        using CsvAuditLog log = Create();
+
+        log.Record(Entry());
+
+        Assert.Equal(2, ReadLines().Length);
     }
 
     [Fact]

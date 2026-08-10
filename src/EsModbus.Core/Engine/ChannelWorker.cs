@@ -216,6 +216,12 @@ public sealed class ChannelWorker : IDisposable
     {
         if (transport is null || !transport.IsOpen)
         {
+            // No write survives a disconnected channel. Held here, a queued write
+            // would fire whenever the port next came back - minutes or hours
+            // later, at a device whose situation may have changed - which is
+            // exactly the silent replay the design rules out. Failing now costs
+            // no bus time and lets the operator see it and decide.
+            FailQueuedWrites("Channel is disconnected; the write was not sent.");
             return TryConnect();
         }
 
@@ -365,6 +371,40 @@ public sealed class ChannelWorker : IDisposable
         lock (writeGate)
         {
             writeQueue.Enqueue(request);
+        }
+    }
+
+    /// <summary>
+    /// Empties the queue and records each request as Failed. Uncapped, unlike the
+    /// drain: the cap exists to protect bus time, and none is being spent here.
+    /// </summary>
+    private void FailQueuedWrites(string reason)
+    {
+        List<WriteRequest> abandoned;
+
+        lock (writeGate)
+        {
+            if (writeQueue.Count == 0)
+            {
+                return;
+            }
+
+            abandoned = [.. writeQueue];
+            writeQueue.Clear();
+        }
+
+        foreach (WriteRequest request in abandoned)
+        {
+            auditLog?.Record(new AuditEntry(
+                clock.UtcNow,
+                user,
+                request.DeviceInstanceId,
+                request.Tag.Name,
+                CachedValue(new TagKey(request.DeviceInstanceId, request.Tag.Name)),
+                string.Empty,
+                string.Empty,
+                WriteOutcome.Failed,
+                reason));
         }
     }
 

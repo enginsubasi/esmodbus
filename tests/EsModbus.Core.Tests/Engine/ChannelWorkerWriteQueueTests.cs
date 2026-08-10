@@ -162,7 +162,7 @@ public class ChannelWorkerWriteQueueTests
     }
 
     [Fact]
-    public void AWriteIsNotAttemptedWhileDisconnected()
+    public void AWriteQueuedWhileDisconnectedIsAbandonedRatherThanReplayed()
     {
         var harness = new Harness();
         using ChannelWorker worker = harness.Create();
@@ -171,6 +171,10 @@ public class ChannelWorkerWriteQueueTests
         // Never connected: RunOnce spends this tick on TryConnect.
         worker.RunOnce();
 
-        Assert.Equal(1, worker.PendingWriteCount);
+        // Not held for the next connection. A setpoint delivered minutes late, to
+        // a device whose situation may have changed, is the silent replay the
+        // design rules out - so the queue is emptied instead.
+        Assert.Equal(0, worker.PendingWriteCount);
+        Assert.Empty(harness.Transports[0].Written);
     }
 }

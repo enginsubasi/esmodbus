@@ -49,6 +49,11 @@ public sealed class CsvAuditLog(string auditDirectory, IClock clock) : IAuditLog
             target.Write(',');
             target.Write(CsvHistorian.Escape(entry.Reason));
             target.Write('\n');
+
+            // Flushed per row, unlike the historian's buffered stream. Writes are
+            // rare, so the cost is nothing, and a record whose purpose is proof
+            // must not be sitting in a buffer when the process is killed.
+            target.Flush();
         }
     }
 
@@ -97,7 +102,12 @@ public sealed class CsvAuditLog(string auditDirectory, IClock clock) : IAuditLog
         // than writing a second header.
         bool isNew = !File.Exists(path);
 
-        writer = new StreamWriter(path, append: true);
+        // FileShare.ReadWrite, not StreamWriter's default: the technician this file
+        // exists for must be able to open it while the application is still
+        // running, and a proof file nobody can read until shutdown is no proof.
+        writer = new StreamWriter(
+            new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite));
+
         openDay = day;
 
         if (isNew)
