@@ -118,7 +118,7 @@ public sealed partial class ProfileEditorViewModel : ObservableObject
             return;
         }
 
-        // Matches Validate()'s OrdinalIgnoreCase duplicate-name check: dedup must use
+        // Matches ProfileValidator.Validate's OrdinalIgnoreCase duplicate-name check: dedup must use
         // the same equality rule the save-time validator uses, or an import that looks
         // clean (no case-only collision detected here) can still get refused on Save.
         HashSet<string> existing = new(
