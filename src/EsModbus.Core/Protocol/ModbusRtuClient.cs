@@ -4,14 +4,16 @@ using EsModbus.Core.Transport;
 namespace EsModbus.Core.Protocol;
 
 /// <summary>
-/// Executes a single Modbus RTU read transaction over a transport. Performs no
-/// retries and no scheduling; <c>ChannelWorker</c> owns both of those policies.
+/// Executes a single Modbus RTU read or write transaction over a transport.
+/// Performs no retries and no scheduling; <c>ChannelWorker</c> owns both of
+/// those policies.
 /// </summary>
 public sealed class ModbusRtuClient(ISerialTransport transport, TimeSpan responseTimeout)
 {
     private const int HeaderLength = 3;
     private const int CrcLength = 2;
     private const int ExceptionFrameLength = 5;
+    private const int WriteResponseLength = 8;
 
     public ushort[] ReadRegisters(
         byte slaveId,
@@ -99,6 +101,47 @@ public sealed class ModbusRtuClient(ISerialTransport transport, TimeSpan respons
 
         byte[] body = ReadExactly(header[2] + CrcLength);
         return RtuFramer.ParseReadResponse([.. header, .. body], slaveId, functionCode);
+    }
+
+    public void WriteSingleCoil(byte slaveId, ushort address, bool on) =>
+        WriteTransact(
+            RtuFramer.BuildWriteSingleCoilRequest(slaveId, address, on),
+            slaveId,
+            FunctionCode.WriteSingleCoil,
+            address);
+
+    public void WriteSingleRegister(byte slaveId, ushort address, ushort value) =>
+        WriteTransact(
+            RtuFramer.BuildWriteSingleRegisterRequest(slaveId, address, value),
+            slaveId,
+            FunctionCode.WriteSingleRegister,
+            address);
+
+    public void WriteMultipleRegisters(byte slaveId, ushort address, ushort[] registers) =>
+        WriteTransact(
+            RtuFramer.BuildWriteMultipleRegistersRequest(slaveId, address, registers),
+            slaveId,
+            FunctionCode.WriteMultipleRegisters,
+            address);
+
+    private void WriteTransact(
+        byte[] request,
+        byte slaveId,
+        FunctionCode functionCode,
+        ushort address)
+    {
+        transport.DiscardBuffers();
+        transport.Write(request);
+
+        // A write response is a fixed 8 bytes, but an exception response is 5,
+        // so the header decides how much more to read — same shape as a read.
+        byte[] header = ReadExactly(HeaderLength);
+
+        byte[] rest = RtuFramer.IsExceptionFunctionCode(header[1])
+            ? ReadExactly(ExceptionFrameLength - HeaderLength)
+            : ReadExactly(WriteResponseLength - HeaderLength);
+
+        RtuFramer.ParseWriteResponse([.. header, .. rest], slaveId, functionCode, address);
     }
 
     private byte[] ReadExactly(int count)

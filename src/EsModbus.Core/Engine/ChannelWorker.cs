@@ -1,8 +1,11 @@
+using System.Globalization;
+using EsModbus.Core.Audit;
 using EsModbus.Core.Diagnostics;
 using EsModbus.Core.Profiles;
 using EsModbus.Core.Protocol;
 using EsModbus.Core.Time;
 using EsModbus.Core.Transport;
+using EsModbus.Core.Validation;
 using EsModbus.Core.Values;
 using EsModbus.Core.Workspaces;
 
@@ -35,6 +38,17 @@ public sealed class ChannelWorker : IDisposable
     private readonly TimeSpan interFrameDelay;
     private readonly TimeSpan responseTimeout;
 
+    /// <summary>
+    /// A burst of writes must not stop the bus reading anything, so the worker
+    /// drains at most this many per tick and then polls regardless.
+    /// </summary>
+    public const int MaxWritesPerTick = 4;
+
+    private readonly object writeGate = new();
+    private readonly Queue<WriteRequest> writeQueue = new();
+    private readonly IAuditLog? auditLog;
+    private readonly string user;
+
     private readonly object stateGate = new();
 
     private ISerialTransport? transport;
@@ -52,7 +66,9 @@ public sealed class ChannelWorker : IDisposable
         TagCache cache,
         ChannelStats stats,
         IClock clock,
-        Action<TimeSpan>? sleep = null)
+        Action<TimeSpan>? sleep = null,
+        IAuditLog? auditLog = null,
+        string? user = null)
     {
         this.config = config;
         this.transportFactory = transportFactory;
@@ -60,6 +76,8 @@ public sealed class ChannelWorker : IDisposable
         this.stats = stats;
         this.clock = clock;
         this.sleep = sleep ?? Thread.Sleep;
+        this.auditLog = auditLog;
+        this.user = user ?? Environment.UserName;
 
         interFrameDelay = config.InterFrameDelay();
         responseTimeout = TimeSpan.FromMilliseconds(config.ResponseTimeoutMs);
@@ -198,14 +216,33 @@ public sealed class ChannelWorker : IDisposable
     {
         if (transport is null || !transport.IsOpen)
         {
+            // No write survives a disconnected channel. Held here, a queued write
+            // would fire whenever the port next came back - minutes or hours
+            // later, at a device whose situation may have changed - which is
+            // exactly the silent replay the design rules out. Failing now costs
+            // no bus time and lets the operator see it and decide.
+            FailQueuedWrites("Channel is disconnected; the write was not sent.");
             return TryConnect();
+        }
+
+        // Writes drain first: an operator pressing send should not wait behind a
+        // poll cycle. The cap is what stops that from starving monitoring.
+        List<WriteRequest> writes = TakeWrites();
+
+        foreach (WriteRequest request in writes)
+        {
+            if (!ExecuteWrite(request))
+            {
+                // The port vanished; abandon the rest of this tick.
+                return true;
+            }
         }
 
         IReadOnlyList<string> due = scheduler.TakeDue();
 
         if (due.Count == 0)
         {
-            return false;
+            return writes.Count > 0;
         }
 
         foreach (string key in due)
@@ -316,6 +353,267 @@ public sealed class ChannelWorker : IDisposable
             }
         }
     }
+
+    public int PendingWriteCount
+    {
+        get
+        {
+            lock (writeGate)
+            {
+                return writeQueue.Count;
+            }
+        }
+    }
+
+    /// <summary>Called from the UI thread while the worker thread drains.</summary>
+    public void EnqueueWrite(WriteRequest request)
+    {
+        lock (writeGate)
+        {
+            writeQueue.Enqueue(request);
+        }
+    }
+
+    /// <summary>
+    /// Empties the queue and records each request as Failed. Uncapped, unlike the
+    /// drain: the cap exists to protect bus time, and none is being spent here.
+    /// </summary>
+    private void FailQueuedWrites(string reason)
+    {
+        List<WriteRequest> abandoned;
+
+        lock (writeGate)
+        {
+            if (writeQueue.Count == 0)
+            {
+                return;
+            }
+
+            abandoned = [.. writeQueue];
+            writeQueue.Clear();
+        }
+
+        foreach (WriteRequest request in abandoned)
+        {
+            auditLog?.Record(new AuditEntry(
+                clock.UtcNow,
+                user,
+                request.DeviceInstanceId,
+                request.Tag.Name,
+                CachedValue(new TagKey(request.DeviceInstanceId, request.Tag.Name)),
+                string.Empty,
+                string.Empty,
+                WriteOutcome.Failed,
+                reason));
+        }
+    }
+
+    private List<WriteRequest> TakeWrites()
+    {
+        List<WriteRequest> taken = [];
+
+        lock (writeGate)
+        {
+            while (taken.Count < MaxWritesPerTick && writeQueue.Count > 0)
+            {
+                taken.Add(writeQueue.Dequeue());
+            }
+        }
+
+        return taken;
+    }
+
+    /// <summary>
+    /// Sends one write: policy gate, encode, write, read-back, audit, cache.
+    /// Returns false only when the port was lost, which ends the tick.
+    /// </summary>
+    private bool ExecuteWrite(WriteRequest request)
+    {
+        // OrdinalIgnoreCase because WorkspaceValidator rejects device ids that
+        // collide under that same comparer, so at most one device can match.
+        DeviceInstance? device = config.Devices.FirstOrDefault(
+            candidate => string.Equals(
+                candidate.Id, request.DeviceInstanceId, StringComparison.OrdinalIgnoreCase));
+
+        if (device is null)
+        {
+            // No device on this channel can satisfy the request. Dropping it is the
+            // only option that does not leave an unroutable write at the head of
+            // the queue forever.
+            return true;
+        }
+
+        TagKey key = new(request.DeviceInstanceId, request.Tag.Name);
+        string oldValue = CachedValue(key);
+        string sentValue = string.Empty;
+        string readBackValue = string.Empty;
+        string reason = string.Empty;
+        WriteOutcome result = WriteOutcome.Failed;
+
+        try
+        {
+            // The engine-side gate. WritePolicy is the same implementation the view
+            // model calls, so the two cannot drift into disagreeing about what is
+            // allowed on the wire.
+            WriteCheck check = WritePolicy.Check(request.Tag, request.Value);
+
+            if (!check.Allowed)
+            {
+                result = WriteOutcome.Rejected;
+                reason = check.Reason ?? string.Empty;
+                return true;
+            }
+
+            ModbusRtuClient active = client
+                ?? throw new IOException("Channel has no open client.");
+
+            if (TagValueEncoder.RequiresReadModifyWrite(request.Tag))
+            {
+                // Modbus RTU is single-master and this application is the master, so
+                // nothing else initiates traffic between this read and its write, and
+                // no poll is interleaved. The residual hazard is the device changing
+                // another bit of the register in that window; the audit row records
+                // the whole register before and after so a clobbered bit is visible.
+                ushort[] current = active.ReadRegisters(
+                    device.SlaveId, request.Tag.FunctionCode, request.Tag.Address, 1);
+
+                oldValue = current[0].ToString(CultureInfo.InvariantCulture);
+
+                ushort modified = TagValueEncoder.ApplyBit(
+                    current[0], request.Tag.BitIndex!.Value, request.Value != 0);
+
+                sentValue = modified.ToString(CultureInfo.InvariantCulture);
+                active.WriteSingleRegister(device.SlaveId, request.Tag.Address, modified);
+            }
+            else
+            {
+                EncodedWrite encoded = TagValueEncoder.Encode(request.Tag, request.Value);
+                sentValue = encoded.RawDisplay;
+
+                switch (encoded.FunctionCode)
+                {
+                    case FunctionCode.WriteSingleCoil:
+                        active.WriteSingleCoil(device.SlaveId, encoded.Address, encoded.CoilValue);
+                        break;
+                    case FunctionCode.WriteSingleRegister:
+                        active.WriteSingleRegister(
+                            device.SlaveId, encoded.Address, encoded.Registers[0]);
+                        break;
+                    default:
+                        active.WriteMultipleRegisters(
+                            device.SlaveId, encoded.Address, encoded.Registers);
+                        break;
+                }
+            }
+
+            stats.RecordSuccess(device.SlaveId);
+            result = WriteOutcome.Written;
+
+            if (request.Tag.Access == TagAccess.WriteOnly)
+            {
+                // A WriteOnly tag cannot be verified by definition, and pretending
+                // otherwise would be worse than saying so.
+                reason = "WriteOnly tag, not verifiable";
+                MarkUncertain(key, request.Value);
+            }
+            else
+            {
+                try
+                {
+                    readBackValue = ReadBack(active, device, request.Tag, key);
+                }
+                catch (ModbusProtocolException exception)
+                {
+                    // The write went out; what the device now holds is unknown. That
+                    // is not a failed write, and recording it as one would mislead
+                    // whoever reads the log later.
+                    reason = exception.Message;
+                    MarkUncertain(key, request.Value);
+                }
+            }
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            reason = exception.Message;
+            HandlePortLoss(exception);
+            return false;
+        }
+        catch (ModbusProtocolException exception)
+        {
+            // Never retried: the slave rejected the request itself.
+            stats.RecordExceptionResponse(device.SlaveId);
+            result = WriteOutcome.Failed;
+            reason = exception.Message;
+        }
+        finally
+        {
+            auditLog?.Record(new AuditEntry(
+                clock.UtcNow,
+                user,
+                request.DeviceInstanceId,
+                request.Tag.Name,
+                oldValue,
+                sentValue,
+                readBackValue,
+                result,
+                reason));
+
+            // On EVERY outcome, matching the fix Phase 1's final review applied to
+            // Execute. A write path that skipped the 3.5-character silence would
+            // reintroduce the bug that was just closed.
+            sleep(interFrameDelay);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the tag back through the same decode path a poll uses, so the grid
+    /// shows what the device holds rather than what the operator typed.
+    /// </summary>
+    private string ReadBack(
+        ModbusRtuClient active,
+        DeviceInstance device,
+        TagDefinition tag,
+        TagKey key)
+    {
+        DateTimeOffset now = clock.UtcNow;
+
+        // The tag's own read function code, not the write code it was just sent with.
+        if (tag.FunctionCode.IsBitFunction())
+        {
+            bool[] bits = active.ReadBits(device.SlaveId, tag.FunctionCode, tag.Address, 1);
+            TagSample sample = TagValueDecoder.DecodeBit(tag, bits, 0, now);
+            cache.Update(key, sample);
+            return Format(sample.Value);
+        }
+
+        ushort[] registers = active.ReadRegisters(
+            device.SlaveId, tag.FunctionCode, tag.Address, (ushort)TagLayout.RegisterCount(tag));
+
+        TagSample decoded = TagValueDecoder.DecodeRegisters(tag, registers, 0, now);
+        cache.Update(key, decoded);
+
+        // For a bit tag the audit records the WHOLE register, not the selected bit,
+        // so a bit clobbered by the read-modify-write is visible afterwards. The
+        // cache still gets the decoded bit, because that is what the grid shows.
+        return tag.BitIndex is not null
+            ? registers[0].ToString(CultureInfo.InvariantCulture)
+            : Format(decoded.Value);
+    }
+
+    private void MarkUncertain(TagKey key, double value) =>
+        cache.Update(key, new TagSample(value, null, TagQuality.Uncertain, clock.UtcNow));
+
+    private string CachedValue(TagKey key) =>
+        cache.TryGet(key, out TagSample sample) && sample.Quality != TagQuality.Bad
+            ? Format(sample.Value)
+            : string.Empty;
+
+    // InvariantCulture, unlike WritePolicy's human-facing messages: these are data
+    // fields in a CSV, and the historian sets the same precedent.
+    private static string Format(double value) =>
+        value.ToString("0.###", CultureInfo.InvariantCulture);
 
     private bool TryConnect()
     {

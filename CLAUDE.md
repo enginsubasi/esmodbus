@@ -2,7 +2,15 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Commands
+## Language
+
+Chat with the user in **Turkish**. Everything else stays in **English**: code,
+identifiers, code comments, commit messages, documentation, specs, plans, test
+names, log messages and any string that ships in the product.
+
+The split is deliberate. Conversation is between the user and the assistant;
+everything else has an audience that may not read Turkish — future
+contributors, reviewers, and the field technicians reading a log line.
 
 ```powershell
 dotnet build                              # build everything
@@ -17,10 +25,17 @@ instead of opening a real port, so there is no separate hardware-only test
 category to invoke deliberately.
 
 `EsModbus.App` has no test project. Its view models and windows are verified
-by manual UI Automation checklists carried out during each task, not by
-automated tests — a real gap, not an oversight, since the App layer is thin
-and WPF-coupled. `EsModbus.Core.Tests` (197 tests as of Phase 1) is where
-logic is expected to be tested.
+by driving the running application through Windows UI Automation at the end of
+each UI task, not by automated tests — a real gap, not an oversight, since the
+App layer is thin and WPF-coupled. `EsModbus.Core.Tests` (305 tests as of
+Phase 2) is where logic is expected to be tested.
+
+**Drive the real app before calling a UI task done.** Phase 1 shipped nineteen
+tasks and 192 passing tests while the application could not start at all. Phase
+2's final task found three more defects that way — a queued write that would
+replay on reconnect, audit rows stuck in a buffer, and an audit file no one
+could read while the app ran — none of which any test in the suite could have
+failed for.
 
 ## Architecture
 
@@ -75,21 +90,49 @@ constructor throws if `maxBackoff` is not positive or exceeds one day, and
 (e.g. an interval of `0`) is caught and skipped by `ChannelWorker` when it
 builds the schedule, so one bad poll group does not take down the channel.
 
-### Three deliberate constraints
+### Two deliberate constraints
 
 - **Addresses are zero-based PDU offsets** everywhere, including the UI. 40001
   is `0`.
-- **`TagAccess`, `Min`, `Max` and `EnumMap` are persisted but not enforced.**
-  Phase 1 performs no writes; Phase 2 enforces them. Profiles authored now stay
-  valid then.
-- **`ChannelWorker` has no priority transaction queue.** The design spec
-  describes one so Phase 2 writes can preempt polls; Phase 1 issues no writes,
-  so a priority queue would have exactly one producer and nothing to
-  prioritise. `RunOnce` is the seam instead: it is the single point where work
-  is selected, currently draining `PollScheduler.TakeDue()` directly. Phase 2
-  adds a write queue consulted before `TakeDue()` without touching `Execute`,
-  the retry policy or the reconnect logic. This is deliberate — do not add a
-  priority queue preemptively.
+- **`String` tags are not writable.** Nothing rejects them at the profile level;
+  they simply are not offered for editing, and `WritePolicy` denies them.
+
+## Writes (Phase 2)
+
+`TagAccess`, `Min`, `Max` and `EnumMap` are now enforced, by `WritePolicy` in
+`EsModbus.Core.Validation`. It is called **twice** per write — once by
+`MainViewModel` to reject early and explain why, once by `ChannelWorker`
+immediately before the frame is built. The duplication is the design: nearly
+every serious Phase 1 defect was a check present on one side of a component
+boundary and absent on the other. Two callers sharing one implementation cannot
+drift; two implementations will. Do not add a second rule set.
+
+`RunOnce` drains a write queue before `PollScheduler.TakeDue()`, capped at
+`MaxWritesPerTick` (4), so an operator holding a key down cannot stop the bus
+reading anything. Writes are still one-at-a-time on the worker's own thread.
+
+Three rules that look like details and are not:
+
+- **Read-back is mandatory and the cache is updated from it, never from the
+  sent value.** A device that accepts a frame and then clamps the value is
+  exactly what read-back exists to catch; showing the operator what they typed
+  would hide it. A `WriteOnly` tag or a failed read-back yields `Uncertain`,
+  not `Good` and not `Bad`.
+- **A write that succeeded but could not be confirmed is not a failed write.**
+  It is audited `Written` with an empty read-back column and a reason. Collapsing
+  the two would mislead whoever reads the log later.
+- **No write survives a disconnected channel.** Queued writes are abandoned and
+  audited `Failed` the moment the channel is found disconnected. Holding them
+  would deliver a setpoint minutes late to a device whose situation may have
+  changed — more dangerous than not writing at all. Do not add replay.
+
+An exception response to a write is never retried, matching the read policy.
+
+Every attempt — including rejections — is appended to
+`%AppData%\EsModbus\audit\<yyyyMMdd>.csv`, flushed per row (writes are rare, and
+a record whose purpose is proof must survive the process being killed) and opened
+`FileShare.ReadWrite` so a technician can read it while the app runs. Audit files
+are never deleted.
 
 ### Poll group merging
 

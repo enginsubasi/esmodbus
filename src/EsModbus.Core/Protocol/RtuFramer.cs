@@ -69,4 +69,110 @@ public static class RtuFramer
 
         return frame.Slice(3, byteCount).ToArray();
     }
+
+    public static byte[] BuildWriteSingleCoilRequest(byte slaveId, ushort address, bool on)
+    {
+        Span<byte> payload = stackalloc byte[6];
+        payload[0] = slaveId;
+        payload[1] = (byte)FunctionCode.WriteSingleCoil;
+        BinaryPrimitives.WriteUInt16BigEndian(payload[2..4], address);
+        // The protocol encodes a coil as 0xFF00 for on and 0x0000 for off;
+        // any other value is undefined.
+        BinaryPrimitives.WriteUInt16BigEndian(payload[4..6], on ? (ushort)0xFF00 : (ushort)0x0000);
+
+        return ModbusCrc.Append(payload);
+    }
+
+    public static byte[] BuildWriteSingleRegisterRequest(byte slaveId, ushort address, ushort value)
+    {
+        Span<byte> payload = stackalloc byte[6];
+        payload[0] = slaveId;
+        payload[1] = (byte)FunctionCode.WriteSingleRegister;
+        BinaryPrimitives.WriteUInt16BigEndian(payload[2..4], address);
+        BinaryPrimitives.WriteUInt16BigEndian(payload[4..6], value);
+
+        return ModbusCrc.Append(payload);
+    }
+
+    public static byte[] BuildWriteMultipleRegistersRequest(
+        byte slaveId,
+        ushort address,
+        ushort[] registers)
+    {
+        if (registers.Length == 0)
+        {
+            throw new ArgumentException("At least one register is required.", nameof(registers));
+        }
+
+        byte byteCount = (byte)(registers.Length * 2);
+        byte[] payload = new byte[7 + byteCount];
+        payload[0] = slaveId;
+        payload[1] = (byte)FunctionCode.WriteMultipleRegisters;
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(2, 2), address);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(4, 2), (ushort)registers.Length);
+        payload[6] = byteCount;
+
+        for (int i = 0; i < registers.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(7 + (i * 2), 2), registers[i]);
+        }
+
+        return ModbusCrc.Append(payload);
+    }
+
+    /// <summary>
+    /// Validates a write response. Throws on any fault; returns silently on success.
+    /// The echoed address is checked because a slave answering about a different
+    /// register than the one written is an addressing fault, and accepting it
+    /// would report a write as successful that landed somewhere else.
+    /// </summary>
+    public static void ParseWriteResponse(
+        ReadOnlySpan<byte> frame,
+        byte expectedSlaveId,
+        FunctionCode expectedFunctionCode,
+        ushort expectedAddress)
+    {
+        if (frame.Length < 5)
+        {
+            throw new ModbusFramingException(
+                $"Write response frame is {frame.Length} bytes, too short to be valid.");
+        }
+
+        if (!ModbusCrc.IsValid(frame))
+        {
+            throw new ModbusCrcException("Write response CRC did not match.");
+        }
+
+        if (frame[0] != expectedSlaveId)
+        {
+            throw new ModbusFramingException(
+                $"Write response came from slave {frame[0]}, expected {expectedSlaveId}.");
+        }
+
+        if (IsExceptionFunctionCode(frame[1]))
+        {
+            throw new ModbusExceptionResponseException((ModbusExceptionCode)frame[2]);
+        }
+
+        if (frame[1] != (byte)expectedFunctionCode)
+        {
+            throw new ModbusFramingException(
+                $"Write response function code was 0x{frame[1]:X2}, " +
+                $"expected 0x{(byte)expectedFunctionCode:X2}.");
+        }
+
+        if (frame.Length < 8)
+        {
+            throw new ModbusFramingException(
+                $"Write response frame is {frame.Length} bytes, expected 8.");
+        }
+
+        ushort echoedAddress = BinaryPrimitives.ReadUInt16BigEndian(frame.Slice(2, 2));
+
+        if (echoedAddress != expectedAddress)
+        {
+            throw new ModbusFramingException(
+                $"Write response echoed address {echoedAddress}, expected {expectedAddress}.");
+        }
+    }
 }

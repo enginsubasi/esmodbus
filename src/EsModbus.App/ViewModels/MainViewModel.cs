@@ -1,13 +1,17 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
+using System.Windows;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using EsModbus.App.Views;
 using EsModbus.Core.Diagnostics;
 using EsModbus.Core.Engine;
 using EsModbus.Core.Historian;
 using EsModbus.Core.Profiles;
 using EsModbus.Core.Time;
+using EsModbus.Core.Validation;
 using EsModbus.Core.Values;
 using EsModbus.Core.Workspaces;
 
@@ -42,6 +46,7 @@ public sealed partial class MainViewModel : ObservableObject
     private static readonly TimeSpan TrendRenderInterval = TimeSpan.FromSeconds(1);
 
     private readonly AppServices services;
+    private readonly Func<ConfirmWriteViewModel, bool?> confirmWrite;
     private readonly Dictionary<TagKey, ObservableTag> rows = [];
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
 
@@ -63,9 +68,16 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string? statusMessage;
 
-    public MainViewModel(AppServices services)
+    /// <summary>
+    /// <paramref name="confirmWrite"/> is injected so the write path stays
+    /// testable and this class keeps no direct dependency on a Window.
+    /// </summary>
+    public MainViewModel(
+        AppServices services,
+        Func<ConfirmWriteViewModel, bool?>? confirmWrite = null)
     {
         this.services = services;
+        this.confirmWrite = confirmWrite ?? ShowConfirmWriteWindow;
 
         foreach (string name in services.Workspaces.ListNames())
         {
@@ -323,13 +335,97 @@ public sealed partial class MainViewModel : ObservableObject
                 foreach (TagDefinition tag in profile.Tags)
                 {
                     var key = new TagKey(device.Id, tag.Name);
-                    var row = new ObservableTag(key, device.DisplayName, tag.Name, tag.Unit);
+                    var row = new ObservableTag(key, device.DisplayName, tag);
                     rows[key] = row;
                     Tags.Add(row);
                 }
             }
         }
     }
+
+    /// <summary>
+    /// Parse, gate, confirm, send. Every failure is a status-bar message; nothing
+    /// here throws into the UI.
+    /// </summary>
+    [RelayCommand]
+    private void CommitWrite(ObservableTag? row)
+    {
+        if (row is null || services.Engine is null)
+        {
+            return;
+        }
+
+        string typed = row.EditValue?.Trim() ?? string.Empty;
+
+        if (typed.Length == 0)
+        {
+            return;
+        }
+
+        // CurrentCulture: the operator typed this, on their own keyboard, and a
+        // Turkish decimal comma must parse.
+        if (!double.TryParse(typed, NumberStyles.Float, CultureInfo.CurrentCulture, out double value))
+        {
+            StatusMessage = $"'{typed}' is not a number.";
+            return;
+        }
+
+        // The UI-side gate. EngineHost and ChannelWorker each run the same check
+        // again; this one exists to explain the problem before a dialog appears.
+        WriteCheck check = WritePolicy.Check(row.Definition, value);
+
+        if (!check.Allowed)
+        {
+            StatusMessage = check.Reason ?? "Write refused.";
+            Log.Write(LogLevel.Warning, row.DeviceName, $"Write refused: {check.Reason}");
+            return;
+        }
+
+        string raw;
+
+        try
+        {
+            raw = TagValueEncoder.Encode(row.Definition, value).RawDisplay;
+        }
+        catch (ArgumentOutOfRangeException exception)
+        {
+            StatusMessage = exception.Message;
+            return;
+        }
+
+        var confirm = new ConfirmWriteViewModel(
+            row.DeviceName,
+            row.TagName,
+            row.Unit,
+            row.DisplayValue,
+            value.ToString("0.###", CultureInfo.CurrentCulture),
+            raw);
+
+        // Shown on EVERY write. There is no "do not ask again": a write to a live
+        // device always costs one deliberate second action.
+        if (confirmWrite(confirm) != true)
+        {
+            StatusMessage = "Write cancelled.";
+            return;
+        }
+
+        WriteCheck queued = services.Engine.Write(row.Key.DeviceInstanceId, row.Definition, value);
+
+        StatusMessage = queued.Allowed
+            ? $"Write queued: {row.TagName} = {raw}."
+            : queued.Reason ?? "Write refused.";
+
+        if (!queued.Allowed)
+        {
+            Log.Write(LogLevel.Warning, row.DeviceName, $"Write refused: {queued.Reason}");
+        }
+    }
+
+    private static bool? ShowConfirmWriteWindow(ConfirmWriteViewModel viewModel) =>
+        new ConfirmWriteWindow(viewModel)
+        {
+            Owner = Application.Current?.MainWindow,
+        }.ShowDialog();
 
     private void OnTagsChanged(object? sender, TagChangedEventArgs e)
     {

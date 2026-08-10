@@ -1,3 +1,4 @@
+using EsModbus.Core.Audit;
 using EsModbus.Core.Engine;
 using EsModbus.Core.Historian;
 using EsModbus.Core.Profiles;
@@ -93,6 +94,9 @@ public sealed class AppServices : IDisposable
                     HeartbeatInterval = TimeSpan.FromMinutes(settings.HeartbeatMinutes),
                 });
 
+            // Its own directory, never mixed with readings, and never pruned.
+            var auditLog = new CsvAuditLog(StorageLocations.AuditDirectory(Root), Clock);
+
             var engine = new EngineHost(
                 workspace,
                 profiles,
@@ -102,7 +106,9 @@ public sealed class AppServices : IDisposable
                 {
                     TrendWindow = TimeSpan.FromMinutes(settings.TrendWindowMinutes),
                     StaleAfter = TimeSpan.FromSeconds(settings.StaleAfterSeconds),
-                });
+                },
+                transportFactory: null,
+                auditLog: auditLog);
 
             CurrentWorkspace = workspace;
             CurrentProfiles = profiles;
