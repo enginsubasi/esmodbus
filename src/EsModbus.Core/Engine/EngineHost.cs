@@ -1,3 +1,4 @@
+using System.Globalization;
 using EsModbus.Core.Audit;
 using EsModbus.Core.Diagnostics;
 using EsModbus.Core.Historian;
@@ -42,6 +43,9 @@ public sealed class EngineHost : IDisposable
 
     private readonly Dictionary<string, ChannelWorker> workersByDevice =
         new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Resolved once and shared with every worker, so all audit rows agree.</summary>
+    private readonly string user = Environment.UserName;
     private readonly object gate = new();
     private readonly HashSet<TagKey> pending = [];
 
@@ -75,7 +79,7 @@ public sealed class EngineHost : IDisposable
             var stats = new ChannelStats();
             var worker = new ChannelWorker(
                 config, profiles, () => factory(config), Cache, stats, clock,
-                auditLog: auditLog);
+                auditLog: auditLog, user: user);
 
             channels.Add(new ChannelHandle(config.Id, worker, stats));
 
@@ -99,15 +103,35 @@ public sealed class EngineHost : IDisposable
     public event EventHandler<TagChangedEventArgs>? TagsChanged;
 
     /// <summary>
+    /// The pre-flight gate, for a caller that wants to reject a value before
+    /// asking the operator to confirm it. A denial is recorded in the audit trail
+    /// here, because a value refused at the UI never reaches a channel worker and
+    /// would otherwise leave no trace at all — and an operator repeatedly pushing
+    /// a value past its limit is exactly what the trail exists to reveal.
+    /// </summary>
+    public WriteCheck CheckWrite(string deviceInstanceId, TagDefinition tag, double value)
+    {
+        WriteCheck check = WritePolicy.Check(tag, value);
+
+        if (!check.Allowed)
+        {
+            RecordDenial(
+                deviceInstanceId, tag, WriteOutcome.Rejected, check.Reason ?? string.Empty);
+        }
+
+        return check;
+    }
+
+    /// <summary>
     /// Queues one operator-initiated write on the worker that owns the device.
     /// Returns the policy verdict; a denial never reaches the wire.
     /// </summary>
     public WriteCheck Write(string deviceInstanceId, TagDefinition tag, double value)
     {
-        // The UI-side gate. ChannelWorker runs the same check again immediately
-        // before building the frame - one implementation, two callers, so the two
-        // cannot drift into disagreeing about what is allowed.
-        WriteCheck check = WritePolicy.Check(tag, value);
+        // The same check CheckWrite ran, so a caller that skipped it is still
+        // safe, and ChannelWorker runs it once more immediately before building
+        // the frame. One implementation, three callers, no room to drift.
+        WriteCheck check = CheckWrite(deviceInstanceId, tag, value);
 
         if (!check.Allowed)
         {
@@ -117,9 +141,12 @@ public sealed class EngineHost : IDisposable
         if (!workersByDevice.TryGetValue(deviceInstanceId, out ChannelWorker? worker))
         {
             // A reason, not an exception: faults are observable state, never
-            // something thrown into the UI.
-            return WriteCheck.Deny(
-                $"Device '{deviceInstanceId}' is not on any enabled channel.");
+            // something thrown into the UI. Recorded as Failed rather than
+            // Rejected - nothing was wrong with the value, the route was missing.
+            string reason = $"Device '{deviceInstanceId}' is not on any enabled channel.";
+            RecordDenial(deviceInstanceId, tag, WriteOutcome.Failed, reason);
+
+            return WriteCheck.Deny(reason);
         }
 
         worker.EnqueueWrite(new WriteRequest
@@ -131,6 +158,34 @@ public sealed class EngineHost : IDisposable
         });
 
         return WriteCheck.Ok();
+    }
+
+    /// <summary>
+    /// An attempt that never reached a channel worker. Sent and read-back columns
+    /// are empty because nothing went out; the old value comes from the cache so
+    /// the row still says what the operator was looking at when they tried.
+    /// </summary>
+    private void RecordDenial(
+        string deviceInstanceId,
+        TagDefinition tag,
+        WriteOutcome outcome,
+        string reason)
+    {
+        string oldValue = Cache.TryGet(new TagKey(deviceInstanceId, tag.Name), out TagSample sample)
+            && sample.Quality != TagQuality.Bad
+                ? sample.Value.ToString("0.###", CultureInfo.InvariantCulture)
+                : string.Empty;
+
+        auditLog?.Record(new AuditEntry(
+            clock.UtcNow,
+            user,
+            deviceInstanceId,
+            tag.Name,
+            oldValue,
+            string.Empty,
+            string.Empty,
+            outcome,
+            reason));
     }
 
     public void Start()
