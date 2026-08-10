@@ -1,0 +1,324 @@
+using EsModbus.Core.Audit;
+using EsModbus.Core.Diagnostics;
+using EsModbus.Core.Engine;
+using EsModbus.Core.Profiles;
+using EsModbus.Core.Protocol;
+using EsModbus.Core.Tests.Time;
+using EsModbus.Core.Tests.Transport;
+using EsModbus.Core.Transport;
+using EsModbus.Core.Values;
+using EsModbus.Core.Workspaces;
+
+namespace EsModbus.Core.Tests.Engine;
+
+public class ChannelWorkerWriteExecutionTests
+{
+    private sealed class RecordingAuditLog : IAuditLog
+    {
+        public List<AuditEntry> Entries { get; } = [];
+
+        public void Record(AuditEntry entry) => Entries.Add(entry);
+
+        public void Flush()
+        {
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private static TagDefinition WritableTag() => new()
+    {
+        Name = "setpoint",
+        Address = 0,
+        DataType = ModbusDataType.UInt16,
+        FunctionCode = FunctionCode.ReadHoldingRegisters,
+        Access = TagAccess.ReadWrite,
+        PollGroup = "default",
+    };
+
+    private static ChannelConfig Config() => new()
+    {
+        Id = "bus-1",
+        Serial = new SerialSettings { PortName = "COM9" },
+        RetryCount = 1,
+        Devices =
+        [
+            new DeviceInstance
+            {
+                Id = "meter-1",
+                DisplayName = "Meter 1",
+                ProfileId = "p",
+                SlaveId = 1,
+            },
+        ],
+    };
+
+    private sealed class Harness
+    {
+        public FakeClock Clock { get; } = new(DateTimeOffset.UnixEpoch);
+
+        public TagCache Cache { get; } = new();
+
+        public ChannelStats Stats { get; } = new();
+
+        public RecordingAuditLog Audit { get; } = new();
+
+        public List<FakeSerialTransport> Transports { get; } = [];
+
+        public int SleepCount { get; private set; }
+
+        public TagDefinition Tag { get; init; } = WritableTag();
+
+        public FakeSerialTransport Transport => Transports[0];
+
+        public AuditEntry LastEntry => Audit.Entries[^1];
+
+        public ChannelWorker Create() => new(
+            Config(),
+            new Dictionary<string, DeviceProfile>
+            {
+                ["p"] = new()
+                {
+                    Id = "p",
+                    Name = "P",
+                    PollGroups = [new PollGroupDefinition { Name = "default", IntervalMs = 1000 }],
+                    Tags = [Tag],
+                },
+            },
+            () =>
+            {
+                var transport = new FakeSerialTransport();
+                Transports.Add(transport);
+                return transport;
+            },
+            Cache,
+            Stats,
+            Clock,
+            sleep: _ => SleepCount++,
+            auditLog: Audit,
+            user: "tester");
+
+        /// <summary>
+        /// Connects, then spends one tick polling so the group is no longer due.
+        /// Every write assertion afterwards sees only the write's own traffic.
+        /// </summary>
+        public ChannelWorker Settled(ushort initialValue = 230)
+        {
+            ChannelWorker worker = Create();
+            worker.RunOnce();
+            Transport.EnqueueResponse(ReadEcho(initialValue));
+            worker.RunOnce();
+            Transport.Written.Clear();
+            return worker;
+        }
+    }
+
+    private static byte[] ReadEcho(ushort value) =>
+        ModbusCrc.Append([0x01, 0x03, 0x02, (byte)(value >> 8), (byte)(value & 0xFF)]);
+
+    private static byte[] WriteEcho(ushort value) =>
+        ModbusCrc.Append([0x01, 0x06, 0x00, 0x00, (byte)(value >> 8), (byte)(value & 0xFF)]);
+
+    private static byte[] ExceptionEcho() => ModbusCrc.Append([0x01, 0x86, 0x02]);
+
+    private static WriteRequest Request(TagDefinition tag, double value) =>
+        new()
+        {
+            DeviceInstanceId = "meter-1",
+            Tag = tag,
+            Value = value,
+            EnqueuedUtc = DateTimeOffset.UnixEpoch,
+        };
+
+    private static TagKey Key => new("meter-1", "setpoint");
+
+    [Fact]
+    public void AWrittenValueIsReadBackAndCached()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(WriteEcho(238));
+        harness.Transport.EnqueueResponse(ReadEcho(238));
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Written, entry.Result);
+        Assert.Equal("238", entry.SentValue);
+        Assert.Equal("238", entry.ReadBackValue);
+        Assert.Equal("230", entry.OldValue);
+        Assert.Equal("tester", entry.User);
+
+        Assert.True(harness.Cache.TryGet(Key, out TagSample sample));
+        Assert.Equal(TagQuality.Good, sample.Quality);
+        Assert.Equal(238, sample.Value);
+    }
+
+    [Fact]
+    public void ADeviceThatClampsProducesDifferingSentAndReadBackValues()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(WriteEcho(500));
+        harness.Transport.EnqueueResponse(ReadEcho(100));
+
+        worker.EnqueueWrite(Request(harness.Tag, 500));
+        worker.RunOnce();
+
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Written, entry.Result);
+        Assert.Equal("500", entry.SentValue);
+        Assert.Equal("100", entry.ReadBackValue);
+
+        Assert.True(harness.Cache.TryGet(Key, out TagSample sample));
+        Assert.Equal(100, sample.Value);
+    }
+
+    [Fact]
+    public void APolicyDenialNeverReachesTheWire()
+    {
+        TagDefinition tag = WritableTag();
+        tag.Access = TagAccess.ReadOnly;
+        var harness = new Harness { Tag = tag };
+        using ChannelWorker worker = harness.Settled();
+
+        worker.EnqueueWrite(Request(tag, 42));
+        worker.RunOnce();
+
+        Assert.Empty(harness.Transport.Written);
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Rejected, entry.Result);
+        Assert.Contains("read-only", entry.Reason);
+    }
+
+    [Fact]
+    public void AWriteOnlyTagSkipsReadBack()
+    {
+        TagDefinition tag = WritableTag();
+        tag.Access = TagAccess.WriteOnly;
+        var harness = new Harness { Tag = tag };
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(WriteEcho(42));
+
+        worker.EnqueueWrite(Request(tag, 42));
+        worker.RunOnce();
+
+        Assert.Single(harness.Transport.Written);
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Written, entry.Result);
+        Assert.Equal("", entry.ReadBackValue);
+        Assert.Contains("WriteOnly", entry.Reason);
+
+        Assert.True(harness.Cache.TryGet(Key, out TagSample sample));
+        Assert.Equal(TagQuality.Uncertain, sample.Quality);
+    }
+
+    [Fact]
+    public void AFailedReadBackIsStillAWrittenWrite()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(WriteEcho(238));
+        harness.Transport.EnqueueTimeout();
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Written, entry.Result);
+        Assert.Equal("", entry.ReadBackValue);
+        Assert.NotEqual("", entry.Reason);
+
+        Assert.True(harness.Cache.TryGet(Key, out TagSample sample));
+        Assert.Equal(TagQuality.Uncertain, sample.Quality);
+    }
+
+    [Fact]
+    public void AModbusExceptionIsLoggedAsFailed()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(ExceptionEcho());
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        Assert.Equal(WriteOutcome.Failed, harness.LastEntry.Result);
+
+        // The poll's value survives: a rejected write changes nothing on the device.
+        Assert.True(harness.Cache.TryGet(Key, out TagSample sample));
+        Assert.Equal(230, sample.Value);
+        Assert.Equal(TagQuality.Good, sample.Quality);
+    }
+
+    [Fact]
+    public void ABitWriteReadsModifiesAndWritesTheWholeRegister()
+    {
+        TagDefinition tag = WritableTag();
+        tag.BitIndex = 3;
+        var harness = new Harness { Tag = tag };
+        using ChannelWorker worker = harness.Settled(initialValue: 0b0011);
+
+        harness.Transport.EnqueueResponse(ReadEcho(0b0011));   // read-modify-write: read
+        harness.Transport.EnqueueResponse(WriteEcho(0b1011));  // the modified register
+        harness.Transport.EnqueueResponse(ReadEcho(0b1011));   // read-back
+
+        worker.EnqueueWrite(Request(tag, 1));
+        worker.RunOnce();
+
+        // THE ASSERTION THIS TEST EXISTS FOR: the write frame carries the whole
+        // modified register (0b1011 = 11), not the bit value (1). A naive
+        // implementation that writes the bit passes every other test here.
+        byte[] writeFrame = Assert.Single(
+            harness.Transport.Written.Where(frame => frame[1] == 0x06));
+        Assert.Equal(0x00, writeFrame[4]);
+        Assert.Equal(0x0B, writeFrame[5]);
+
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal("3", entry.OldValue);
+        Assert.Equal("11", entry.SentValue);
+        Assert.Equal("11", entry.ReadBackValue);
+    }
+
+    [Fact]
+    public void TheInterFrameGapRunsOnEveryWriteOutcome()
+    {
+        // Denied: nothing reaches the wire, but the gap still runs.
+        TagDefinition readOnly = WritableTag();
+        readOnly.Access = TagAccess.ReadOnly;
+        var denied = new Harness { Tag = readOnly };
+        using (ChannelWorker worker = denied.Settled())
+        {
+            int before = denied.SleepCount;
+            worker.EnqueueWrite(Request(readOnly, 42));
+            worker.RunOnce();
+            Assert.True(denied.SleepCount > before, "denied write did not sleep");
+        }
+
+        // Failed: the slave rejected the request.
+        var failed = new Harness();
+        using (ChannelWorker worker = failed.Settled())
+        {
+            failed.Transport.EnqueueResponse(ExceptionEcho());
+            int before = failed.SleepCount;
+            worker.EnqueueWrite(Request(failed.Tag, 238));
+            worker.RunOnce();
+            Assert.True(failed.SleepCount > before, "failed write did not sleep");
+        }
+
+        // Written: the ordinary path.
+        var written = new Harness();
+        using (ChannelWorker worker = written.Settled())
+        {
+            written.Transport.EnqueueResponse(WriteEcho(238));
+            written.Transport.EnqueueResponse(ReadEcho(238));
+            int before = written.SleepCount;
+            worker.EnqueueWrite(Request(written.Tag, 238));
+            worker.RunOnce();
+            Assert.True(written.SleepCount > before, "successful write did not sleep");
+        }
+    }
+}
