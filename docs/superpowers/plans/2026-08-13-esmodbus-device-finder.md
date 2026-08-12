@@ -740,8 +740,11 @@ public class ProbeStrategyTests
     {
         // A partial character left over from a wrong-baud attempt corrupts the next
         // frame and produces a false negative on a setting that would have worked.
+        // Leaving a byte unread mid-buffer is how FakeSerialTransport models that:
+        // reading one of two bytes strands the second exactly where a driver would.
         FakeSerialTransport transport = Opened();
-        transport.EnqueueResponse([0xAA]);
+        transport.EnqueueResponse([0xAA, 0xBB]);
+        transport.Read(new byte[1], 0, 1, Timeout);
         transport.EnqueueResponse(ModbusCrc.Append([0x01, 0x03, 0x02, 0x00, 0x2A]));
 
         ProbeResult result = ProbeStrategy.Probe(transport, 1, Timeout, Clock());
@@ -764,7 +767,9 @@ public class ProbeStrategyTests
         // Seven bytes of eleven bits each at 1200 baud is about 64 ms, plus margin.
         TimeSpan timeout = ProbeStrategy.TimeoutFor(1200, minMs: 50, marginMs: 25);
 
-        Assert.Equal(7 * 11 * 1000.0 / 1200 + 25, timeout.TotalMilliseconds, precision: 6);
+        // Three decimal places: a TimeSpan tick is 100 ns, so the stored value is
+        // truncated well before the arithmetic result's digits run out.
+        Assert.Equal((7 * 11 * 1000.0 / 1200) + 25, timeout.TotalMilliseconds, precision: 3);
     }
 }
 ```
