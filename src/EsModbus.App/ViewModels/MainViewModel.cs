@@ -282,6 +282,13 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
+    public void OpenDeviceFinder() =>
+        new Views.DeviceFinderWindow
+        {
+            Owner = System.Windows.Application.Current.MainWindow,
+        }.ShowDialog();
+
+    [RelayCommand]
     public void OpenSettings() =>
         new Views.SettingsWindow
         {
