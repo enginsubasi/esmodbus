@@ -84,10 +84,27 @@ public sealed class ModbusRtuClient(ISerialTransport transport, TimeSpan respons
         byte slaveId,
         FunctionCode functionCode,
         ushort startAddress,
-        ushort quantity)
+        ushort quantity) =>
+        Transact(
+            RtuFramer.BuildReadRequest(slaveId, functionCode, startAddress, quantity),
+            slaveId,
+            functionCode);
+
+    /// <summary>
+    /// FC 0x11. Reads only: it reports what the slave calls itself and whether it is
+    /// running, and changes nothing. The response carries a byte count in the same
+    /// position as a register read, so it parses through the same path.
+    /// </summary>
+    public byte[] ReportServerId(byte slaveId) =>
+        Transact(
+            RtuFramer.BuildReportServerIdRequest(slaveId),
+            slaveId,
+            FunctionCode.ReportServerId);
+
+    private byte[] Transact(byte[] request, byte slaveId, FunctionCode functionCode)
     {
         transport.DiscardBuffers();
-        transport.Write(RtuFramer.BuildReadRequest(slaveId, functionCode, startAddress, quantity));
+        transport.Write(request);
 
         // The response length is unknown until the header is in hand, because an
         // exception response is shorter than any successful one.

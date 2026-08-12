@@ -10,6 +10,14 @@ public enum FunctionCode : byte
     WriteSingleRegister = 0x06,
     WriteMultipleCoils = 0x0F,
     WriteMultipleRegisters = 0x10,
+
+    /// <summary>
+    /// Optional in the specification and absent from many devices, so a caller must
+    /// treat an exception response to it as ordinary. Read-only: it returns the
+    /// slave's identity and run status and modifies nothing, which is why the
+    /// read-only Device Finder is allowed to issue it.
+    /// </summary>
+    ReportServerId = 0x11,
 }
 
 public enum ModbusExceptionCode : byte
