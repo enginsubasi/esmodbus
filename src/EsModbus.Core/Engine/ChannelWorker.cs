@@ -105,6 +105,20 @@ public sealed class ChannelWorker : IDisposable
         }
     }
 
+    /// <summary>The COM port this worker owns exclusively.</summary>
+    public string PortName => config.Serial.PortName;
+
+    /// <summary>
+    /// False when <see cref="Stop"/> could not join the worker thread inside its
+    /// two-second timeout, in which case that thread may still hold the port open —
+    /// <see cref="Stop"/> deliberately leaves <c>thread</c> in place in exactly that
+    /// case. Anything that intends to take the port over must check this rather than
+    /// trusting <see cref="State"/>, which reads <c>Stopped</c> either way. Written
+    /// only by <see cref="Start"/> and <see cref="Stop"/>, both of which run on the
+    /// caller's thread, so a caller that stops and then reads this sees its own write.
+    /// </summary>
+    public bool IsPortReleased => thread is null;
+
     public event EventHandler<ChannelStateChangedEventArgs>? StateChanged;
 
     /// <summary>
