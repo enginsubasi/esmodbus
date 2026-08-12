@@ -145,6 +145,49 @@ a record whose purpose is proof must survive the process being killed) and opene
 `FileShare.ReadWrite` so a technician can read it while the app runs. Audit files
 are never deleted.
 
+## Discovery (Device Finder)
+
+`EsModbus.Core.Discovery` sweeps a port for slaves at unknown line settings.
+`ProbeStrategy` classifies one probe, `PassiveListener` splits raw bytes into
+frames, `DeviceFinder` runs the three stages, `DeviceIdentifier` runs the
+identification chain. It adds no protocol code of its own: frames come from
+`RtuFramer`, checksums from `ModbusCrc`, timing from
+`SerialSettings.InterFrameDelay()`.
+
+Four rules that look like details and are not:
+
+- **The finder never writes.** Only `0x03`, `0x11` and a profile's configured
+  read codes may be issued. No `0x05`, `0x06`, `0x0F`, `0x10`, `0x16`, and no
+  broadcast — address 0 is never probed, and 248–255 are reserved. A test asserts
+  this over every frame the finder puts on the bus, because review alone is not
+  enough to keep it true.
+- **An exception response is a successful detection**, inverting the engine's
+  normal policy. `ProbeStrategy` is deliberately not `ModbusRtuClient`: that
+  class collapses "a valid frame from another address" — free passive discovery —
+  into the same `ModbusFramingException` as genuine junk.
+- **A scan owns the port exclusively.** `EngineHost.TryAcquirePort` stops the
+  channels on it and `PortLease.Dispose` restarts them, always from a `finally`.
+  A worker that did not release the port inside its stop timeout causes the lease
+  to be refused with a reason, never taken anyway — `State` reads `Stopped`
+  either way, so only `ChannelWorker.IsPortReleased` tells the truth. Leaving a
+  channel stopped after a scan is a defect.
+- **Product knowledge is data.** `DeviceProfile.Discovery` narrows the axes and
+  supplies identification registers; the generic sweep is the base, because a
+  product-restricted finder reports *nothing found* when the address is occupied
+  by a third-party device — which is very often the actual answer. Hints
+  *intersect* the user's axes rather than replacing them, and an intersection
+  that empties an axis falls back to the user's choice: scanning nothing at all
+  is a worse answer than ignoring a hint.
+
+`EngineHostOptions.WorkerSleep` exists for the same reason `transportFactory`
+does. A test that starts real workers would otherwise spend each channel's idle
+second in real time.
+
+Identification of an ESMOD device is still weak: `0x11` is implemented in the
+ESMOD shared core but not yet enabled in esmodR0001, and no register reports a
+model id. Track that against the esmod repository rather than working around it
+here.
+
 ### Poll group merging
 
 `PollGroupBuilder` merges a group's tags into the fewest transactions, but only

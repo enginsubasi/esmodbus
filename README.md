@@ -66,6 +66,7 @@ Everything lives under `%AppData%\EsModbus\`:
 | `logs\<workspace>\<yyyyMMdd>.csv` | Narrow archive: timestamp, device, tag, value, quality |
 | `audit\<yyyyMMdd>.csv` | Every write attempt, including refused ones |
 | `settings.json` | Application settings |
+| `finder.json` | Device Finder axes and timings |
 
 Profiles and workspaces are human-readable and diff-friendly, so they can be
 shared by email or committed to a repository.
@@ -88,3 +89,37 @@ After the write the value is read back from the device and the grid shows what
 the device actually holds, not what was typed. A device that silently clamps a
 value is visible immediately, and in the audit row, where the sent and read-back
 columns differ.
+
+## Finding devices
+
+A Modbus RTU slave is reachable only when the master already knows its baud
+rate, its character format and its address. Get one wrong and the device is
+silent, and silence looks identical to a dead device, a cut cable and a wrong
+address.
+
+**Find Devices…** sweeps the combinations and reports what answered. It is
+read-only: it issues only function code `0x03` to probe and `0x11` to identify,
+never a write and never a broadcast.
+
+It works in three stages. It listens first, because a bus that is already being
+polled reveals everything with nothing sent. It then sweeps the configured baud
+rates, character formats and addresses, most likely combination first —
+19200/8E1 is tried before 115200/8N2, and address 1 before address 200. Every
+candidate is finally re-probed with a longer timeout, and one that does not
+answer consistently is reported *unconfirmed* rather than dropped: an
+intermittent responder is a finding worth showing.
+
+An exception response counts as a find. A device answering "illegal data
+address" has proved its presence, its address and its line settings exactly as
+firmly as one that returns data.
+
+8N1 is swept but flagged non-standard. It is a 10-bit character the
+specification does not allow, common enough in shipped devices that leaving it
+out would make the finder fail on real hardware — and worth seeing in the result,
+because it explains why a device may be flaky.
+
+Narrowing any axis is the main lever on how long a scan takes. Picking a product
+profile narrows them automatically and puts that product's factory defaults
+first. Scanning a port stops any channel using it for the duration and restarts
+it afterwards. Results are session state and are not saved; the axes are, in
+`finder.json`.
