@@ -2354,8 +2354,14 @@ public sealed class FakeModbusBus
         /// <summary>When set, the slave rejects the probe instead of returning data.</summary>
         public ModbusExceptionCode RejectProbeWith { get; init; } = ModbusExceptionCode.None;
 
-        /// <summary>1 answers every request; 2 answers every other one, and so on.</summary>
-        public int AnswerEveryNth { get; init; } = 1;
+        /// <summary>
+        /// 0 answers every request. 2 drops every second one, 3 every third, and so
+        /// on — the marginal responder that answers a sweep probe and then fails a
+        /// confirmation repetition, which is the path that produces an unconfirmed
+        /// result. Dropping the FIRST request instead would make the device
+        /// invisible to the sweep entirely, which is a different scenario.
+        /// </summary>
+        public int SilentEveryNth { get; init; }
 
         /// <summary>Null makes FC 0x11 unsupported, which is the common case.</summary>
         public string? ServerId { get; init; }
@@ -2452,7 +2458,7 @@ public sealed class FakeModbusBus
 
         seen[address] = seen.GetValueOrDefault(address) + 1;
 
-        if (slave.AnswerEveryNth > 1 && seen[address] % slave.AnswerEveryNth != 0)
+        if (slave.SilentEveryNth > 1 && seen[address] % slave.SilentEveryNth == 0)
         {
             return [];
         }
@@ -2620,7 +2626,9 @@ public class DeviceFinderTests
     public void AnIntermittentResponderIsReportedUnconfirmedRatherThanDropped()
     {
         var bus = new FakeModbusBus();
-        bus.Slaves.Add(new FakeModbusBus.FakeSlave(7, Nine600Even) { AnswerEveryNth = 2 });
+        // Answers the sweep probe, then drops every second request, so a
+        // confirmation repetition finds silence.
+        bus.Slaves.Add(new FakeModbusBus.FakeSlave(7, Nine600Even) { SilentEveryNth = 2 });
 
         FinderResult found = Assert.Single(Finder(bus).Scan(Narrow()));
 
