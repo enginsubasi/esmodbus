@@ -145,6 +145,26 @@ public class ProbeStrategyTests
     }
 
     [Fact]
+    public void OneProbeCostsOneTimeoutEvenWhenEveryReadConsumesOne()
+    {
+        // A line trickling bytes at just under the timeout interval. Giving every
+        // read the full timeout makes one probe cost (number of reads × timeout),
+        // which turns a 251-byte body into seconds and a scan into an apparent hang
+        // — the one failure a technician cannot diagnose from the outside.
+        FakeClock clock = Clock();
+        FakeSerialTransport transport = Opened();
+        transport.Trickle(clock, TimeSpan.FromMilliseconds(45));
+        transport.EnqueueResponse(ModbusCrc.Append([0x01, 0x03, 0x02, 0x00, 0x2A]));
+
+        ProbeResult result = ProbeStrategy.Probe(transport, 1, Timeout, clock);
+
+        Assert.True(
+            result.Elapsed <= Timeout,
+            $"One probe took {result.Elapsed.TotalMilliseconds} ms "
+                + $"against a {Timeout.TotalMilliseconds} ms timeout.");
+    }
+
+    [Fact]
     public void TimeoutIsFlooredAtTheConfiguredMinimum()
     {
         // At 115200 baud a seven-byte response takes well under a millisecond.

@@ -8,7 +8,7 @@ public class FinderOrderingTests
     [Fact]
     public void TheSpecificationsDefaultLineSettingIsTriedFirst()
     {
-        IReadOnlyList<LineSetting> order = FinderOrdering.LineSettings(new FinderOptions());
+        IReadOnlyList<LineSetting> order = LineSettings(new FinderOptions());
 
         Assert.Equal(
             [
@@ -23,7 +23,7 @@ public class FinderOrderingTests
     [Fact]
     public void EveryConfiguredCombinationAppearsExactlyOnce()
     {
-        IReadOnlyList<LineSetting> order = FinderOrdering.LineSettings(new FinderOptions());
+        IReadOnlyList<LineSetting> order = LineSettings(new FinderOptions());
 
         Assert.Equal(32, order.Count);
         Assert.Equal(32, order.Distinct().Count());
@@ -34,7 +34,7 @@ public class FinderOrderingTests
     {
         var options = new FinderOptions { BaudRates = [1200, 2400], Formats = [.. SerialFormats.All] };
 
-        IReadOnlyList<LineSetting> order = FinderOrdering.LineSettings(options);
+        IReadOnlyList<LineSetting> order = LineSettings(options);
 
         Assert.Equal(
             [
@@ -64,7 +64,7 @@ public class FinderOrderingTests
                 new LineSetting(19200, CharacterFormat.EightEvenOne),
                 new LineSetting(9600, CharacterFormat.EightEvenOne),
             ],
-            FinderOrdering.LineSettings(options));
+            LineSettings(options));
     }
 
     [Fact]
@@ -120,4 +120,12 @@ public class FinderOrderingTests
 
         Assert.Empty(FinderOrdering.Addresses(options, null));
     }
+
+    /// <summary>
+    /// The production caller narrows the two axes and passes those; these tests read
+    /// the same two off a <see cref="FinderOptions"/> so they stay written in terms
+    /// of a configuration rather than two loose lists.
+    /// </summary>
+    private static IReadOnlyList<LineSetting> LineSettings(FinderOptions options) =>
+        FinderOrdering.LineSettings(options.BaudRates, options.Formats);
 }

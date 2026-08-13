@@ -30,14 +30,20 @@ public static class FinderOrdering
         _ => 3,
     };
 
-    public static IReadOnlyList<LineSetting> LineSettings(FinderOptions options)
+    /// <summary>
+    /// Takes the two axes rather than the whole <see cref="FinderOptions"/>: those
+    /// are the only fields it reads, and a caller that has narrowed them cannot then
+    /// hand over an options object whose other fields silently reverted to defaults.
+    /// </summary>
+    public static IReadOnlyList<LineSetting> LineSettings(
+        IReadOnlyList<int> baudRates, IReadOnlyList<CharacterFormat> formats)
     {
         HashSet<LineSetting> configured =
         [
-            .. options.BaudRates
+            .. baudRates
                 .Distinct()
                 .SelectMany(
-                    _ => options.Formats.Distinct(),
+                    _ => formats.Distinct(),
                     (baud, format) => new LineSetting(baud, format)),
         ];
 

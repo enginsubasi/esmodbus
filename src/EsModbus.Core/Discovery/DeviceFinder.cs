@@ -54,7 +54,9 @@ public sealed class DeviceFinder(
         DiscoveryHints? hints = ResolveHints(options.ProfileId);
         var template = new SerialSettings { PortName = options.PortName };
 
-        List<LineSetting> lineSettings = [.. FinderOrdering.LineSettings(Narrow(options, hints))];
+        (List<int> baudRates, List<CharacterFormat> formats) = Narrow(options, hints);
+
+        List<LineSetting> lineSettings = [.. FinderOrdering.LineSettings(baudRates, formats)];
         IReadOnlyList<byte> addresses =
             FinderOrdering.Addresses(options, hints?.FactoryDefaultAddress);
 
@@ -100,12 +102,19 @@ public sealed class DeviceFinder(
     /// A product profile narrows the axes; a generic scan sweeps everything. The
     /// narrowing is an intersection, never a replacement: a user who deselected 8N2
     /// does not get it back by picking a profile that supports it.
+    ///
+    /// Returns the two axes rather than a whole <see cref="FinderOptions"/>. A fresh
+    /// options object would carry the defaults of every field this method does not
+    /// copy — the timeouts, the listen window, the repetition count — and the first
+    /// caller to read one of those from the narrowed object would silently get a
+    /// default instead of the user's value.
     /// </summary>
-    private static FinderOptions Narrow(FinderOptions options, DiscoveryHints? hints)
+    private static (List<int> BaudRates, List<CharacterFormat> Formats) Narrow(
+        FinderOptions options, DiscoveryHints? hints)
     {
         if (hints is null)
         {
-            return options;
+            return (options.BaudRates, options.Formats);
         }
 
         List<int> baudRates = hints.BaudRates.Count == 0
@@ -118,14 +127,9 @@ public sealed class DeviceFinder(
 
         // An intersection that empties an axis would scan nothing at all, which is a
         // worse answer than ignoring the hint.
-        return new FinderOptions
-        {
-            PortName = options.PortName,
-            BaudRates = baudRates.Count > 0 ? baudRates : options.BaudRates,
-            Formats = formats.Count > 0 ? formats : options.Formats,
-            FirstAddress = options.FirstAddress,
-            LastAddress = options.LastAddress,
-        };
+        return (
+            baudRates.Count > 0 ? baudRates : options.BaudRates,
+            formats.Count > 0 ? formats : options.Formats);
     }
 
     private DiscoveryHints? ResolveHints(string? profileId) =>
@@ -259,7 +263,12 @@ public sealed class DeviceFinder(
 
                 report(FinderStage.ActiveSweep, line, address);
 
-                if (options.StopOnFirstHit && candidates.Count > 0)
+                // Only the address currently being probed ends the sweep. The
+                // dictionary also holds passive observations and foreign-address
+                // observations, neither of which is the device the user asked to
+                // find; counting them stops the sweep on the first probe of the
+                // default configuration, hit or miss.
+                if (options.StopOnFirstHit && result.IsHit)
                 {
                     return;
                 }

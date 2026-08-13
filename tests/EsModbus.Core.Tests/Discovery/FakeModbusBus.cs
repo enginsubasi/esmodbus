@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using EsModbus.Core.Discovery;
 using EsModbus.Core.Protocol;
 using EsModbus.Core.Transport;
 
@@ -31,6 +32,14 @@ public sealed class FakeModbusBus
 
         /// <summary>Null makes FC 0x11 unsupported, which is the common case.</summary>
         public string? ServerId { get; init; }
+
+        /// <summary>
+        /// When set, every reply carries this address instead of the one the request
+        /// was sent to — a second master answering, or a device the sweep never
+        /// asked about. That is a <see cref="ProbeResultKind.ForeignAddress"/>
+        /// observation, which is free information and explicitly not a hit.
+        /// </summary>
+        public byte? RespondAsAddress { get; init; }
     }
 
     private sealed class BusTransport(FakeModbusBus bus, SerialSettings settings) : ISerialTransport
@@ -43,6 +52,16 @@ public sealed class FakeModbusBus
         {
             IsOpen = true;
             bus.Opened.Add(settings);
+
+            if (SerialFormats.TryFrom(settings, out CharacterFormat format)
+                && bus.Unsolicited.TryGetValue(
+                    new LineSetting(settings.BaudRate, format), out byte[]? bytes))
+            {
+                foreach (byte value in bytes)
+                {
+                    pending.Enqueue(value);
+                }
+            }
         }
 
         public void Close() => IsOpen = false;
@@ -95,6 +114,13 @@ public sealed class FakeModbusBus
     /// <summary>Every frame the finder put on the bus. Asserted against for the safety rules.</summary>
     public List<byte[]> Written { get; } = [];
 
+    /// <summary>
+    /// Bytes already on the wire when a transport is opened at that line setting, as
+    /// a master polling the segment produces. Stage 1 exists to hear exactly this,
+    /// and without it <see cref="PassiveListener.Listen"/> has nothing to parse.
+    /// </summary>
+    public Dictionary<LineSetting, byte[]> Unsolicited { get; } = [];
+
     public ISerialTransport Create(SerialSettings settings) => new BusTransport(this, settings);
 
     private byte[] Respond(SerialSettings settings, byte[] request)
@@ -130,22 +156,24 @@ public sealed class FakeModbusBus
             return [];
         }
 
+        byte replying = slave.RespondAsAddress ?? address;
+
         return (FunctionCode)request[1] switch
         {
             FunctionCode.ReportServerId when slave.ServerId is not null =>
                 ModbusCrc.Append(
                 [
-                    address,
+                    replying,
                     (byte)FunctionCode.ReportServerId,
                     (byte)slave.ServerId.Length,
                     .. slave.ServerId.Select(character => (byte)character),
                 ]),
             FunctionCode.ReportServerId =>
-                ModbusCrc.Append([address, 0x91, (byte)ModbusExceptionCode.IllegalFunction]),
+                ModbusCrc.Append([replying, 0x91, (byte)ModbusExceptionCode.IllegalFunction]),
             FunctionCode.ReadHoldingRegisters or FunctionCode.ReadInputRegisters =>
-                ReadResponse(slave, address, request[1]),
+                ReadResponse(slave, replying, request[1]),
             _ => ModbusCrc.Append(
-                [address, (byte)(request[1] | 0x80), (byte)ModbusExceptionCode.IllegalFunction]),
+                [replying, (byte)(request[1] | 0x80), (byte)ModbusExceptionCode.IllegalFunction]),
         };
     }
 

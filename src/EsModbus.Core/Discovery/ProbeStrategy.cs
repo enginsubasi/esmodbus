@@ -105,6 +105,13 @@ public static class ProbeStrategy
     {
         DateTimeOffset started = clock.UtcNow;
 
+        // One deadline for the whole probe, not one timeout per read. The
+        // ISerialTransport contract lets every call consume its full timeout, so
+        // giving each read the whole of it costs (number of reads × timeout) on a
+        // line trickling bytes just under that interval — seconds for one probe,
+        // and a scan that appears to hang.
+        DateTimeOffset deadline = started + timeout;
+
         // A partial character left over from a wrong-baud attempt would otherwise
         // corrupt this frame and produce a false negative on a setting that would
         // have worked.
@@ -112,7 +119,7 @@ public static class ProbeStrategy
         transport.Write(BuildProbe(slaveId));
 
         byte[] buffer = new byte[MaxFrameLength];
-        int header = ReadUpTo(transport, buffer, 0, HeaderLength, timeout);
+        int header = ReadUpTo(transport, buffer, 0, HeaderLength, deadline, clock);
 
         if (header == 0)
         {
@@ -136,7 +143,7 @@ public static class ProbeStrategy
             return Junk(buffer, header, clock.UtcNow - started);
         }
 
-        int rest = ReadUpTo(transport, buffer, HeaderLength, total - HeaderLength, timeout);
+        int rest = ReadUpTo(transport, buffer, HeaderLength, total - HeaderLength, deadline, clock);
 
         if (rest < total - HeaderLength)
         {
@@ -195,14 +202,32 @@ public static class ProbeStrategy
     private static ProbeResult Junk(byte[] buffer, int length, TimeSpan elapsed) =>
         new(ProbeResultKind.Garbage, 0, ModbusExceptionCode.None, buffer[..length], elapsed);
 
+    /// <summary>
+    /// Reads until the count is met, the line goes quiet, or the probe's deadline
+    /// passes — whichever comes first. Each read gets what is left of the deadline,
+    /// never the whole timeout again, so the probe as a whole costs one timeout.
+    /// A partial read is not an error here: the caller treats a short frame as junk.
+    /// </summary>
     private static int ReadUpTo(
-        ISerialTransport transport, byte[] buffer, int offset, int count, TimeSpan timeout)
+        ISerialTransport transport,
+        byte[] buffer,
+        int offset,
+        int count,
+        DateTimeOffset deadline,
+        IClock clock)
     {
         int total = 0;
 
         while (total < count)
         {
-            int read = transport.Read(buffer, offset + total, count - total, timeout);
+            TimeSpan remaining = deadline - clock.UtcNow;
+
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            int read = transport.Read(buffer, offset + total, count - total, remaining);
 
             if (read <= 0)
             {

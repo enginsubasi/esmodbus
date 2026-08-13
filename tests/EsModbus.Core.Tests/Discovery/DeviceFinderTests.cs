@@ -116,6 +116,46 @@ public class DeviceFinderTests
     }
 
     [Fact]
+    public void PassiveTrafficDoesNotStopTheSweepBeforeAnythingAnswersAProbe()
+    {
+        // The passive stage fills the same candidate dictionary the sweep does, and
+        // it runs first by default. Stopping on "something has been recorded" ends
+        // the sweep after one probe on the normal configuration.
+        var bus = new FakeModbusBus();
+        bus.Slaves.Add(new FakeModbusBus.FakeSlave(6, Nine600Even));
+        bus.Unsolicited[Nine600Even] = ModbusCrc.Append([0x02, 0x03, 0x02, 0x00, 0x2A]);
+
+        FinderOptions options = Narrow();
+        options.PassiveListenFirst = true;
+        options.PassiveListenMs = 50;
+        options.StopOnFirstHit = true;
+
+        IReadOnlyList<FinderResult> results = Finder(bus).Scan(options);
+
+        Assert.Contains(results, result => result.SlaveAddress == 2);
+        Assert.Contains(results, result => result.SlaveAddress == 6);
+    }
+
+    [Fact]
+    public void AForeignAddressObservationDoesNotEndTheSweep()
+    {
+        // Another master was overheard while the address actually being probed
+        // stayed silent. ProbeStrategy.IsHit deliberately excludes that kind, and
+        // StopOnFirstHit must agree with it.
+        var bus = new FakeModbusBus();
+        bus.Slaves.Add(new FakeModbusBus.FakeSlave(1, Nine600Even) { RespondAsAddress = 9 });
+        bus.Slaves.Add(new FakeModbusBus.FakeSlave(6, Nine600Even));
+
+        FinderOptions options = Narrow();
+        options.StopOnFirstHit = true;
+
+        IReadOnlyList<FinderResult> results = Finder(bus).Scan(options);
+
+        Assert.Contains(results, result => result.SlaveAddress == 9);
+        Assert.Contains(results, result => result.SlaveAddress == 6);
+    }
+
+    [Fact]
     public void AnIntermittentResponderIsReportedUnconfirmedRatherThanDropped()
     {
         var bus = new FakeModbusBus();
