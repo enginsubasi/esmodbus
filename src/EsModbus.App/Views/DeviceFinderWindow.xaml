@@ -1,0 +1,94 @@
+<Window x:Class="EsModbus.App.Views.DeviceFinderWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Find Devices" Height="640" Width="1000">
+    <DockPanel Margin="10">
+        <StatusBar DockPanel.Dock="Bottom">
+            <TextBlock Text="{Binding StatusMessage}" />
+        </StatusBar>
+
+        <Border DockPanel.Dock="Top" Padding="8" Margin="0,0,0,8"
+                BorderThickness="1" BorderBrush="Gray">
+            <TextBlock TextWrapping="Wrap"
+                       Text="This scan only reads. It never writes to a device and never broadcasts. Scanning a port stops any channel using it until the scan ends." />
+        </Border>
+
+        <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Margin="0,0,16,0">
+                <TextBlock Text="Port" />
+                <ComboBox Width="140" HorizontalAlignment="Left"
+                          ItemsSource="{Binding AvailablePorts}"
+                          SelectedItem="{Binding SelectedPort}" />
+                <TextBlock Text="Product profile (optional)" Margin="0,8,0,0" />
+                <ComboBox Width="140" HorizontalAlignment="Left"
+                          ItemsSource="{Binding ProfileIds}"
+                          SelectedItem="{Binding SelectedProfileId}" />
+                <TextBlock Text="First address" Margin="0,8,0,0" />
+                <TextBox Width="140" HorizontalAlignment="Left" Text="{Binding FirstAddress}" />
+                <TextBlock Text="Last address" Margin="0,8,0,0" />
+                <TextBox Width="140" HorizontalAlignment="Left" Text="{Binding LastAddress}" />
+                <CheckBox Content="Listen before probing" Margin="0,8,0,0"
+                          IsChecked="{Binding PassiveListenFirst}" />
+                <CheckBox Content="Stop at first device" Margin="0,4,0,0"
+                          IsChecked="{Binding StopOnFirstHit}" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Margin="0,0,16,0">
+                <TextBlock Text="Baud rates" />
+                <ItemsControl ItemsSource="{Binding BaudRates}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <CheckBox Content="{Binding Label}" IsChecked="{Binding IsSelected}" />
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="Character formats" />
+                <ItemsControl ItemsSource="{Binding Formats}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <CheckBox Content="{Binding Label}" IsChecked="{Binding IsSelected}" />
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                    <!-- StartScanCommand is an AsyncRelayCommand, which disables
+                         itself while it runs, so no converter is needed here. -->
+                    <Button Content="Start scan" Width="100" Command="{Binding StartScanCommand}" />
+                    <Button Content="Cancel" Width="90" Margin="8,0,0,0"
+                            Command="{Binding CancelScanCommand}"
+                            IsEnabled="{Binding IsScanning}" />
+                </StackPanel>
+
+                <ProgressBar Height="16" Margin="0,8,0,0" Minimum="0" Maximum="1"
+                             Value="{Binding ProgressFraction, Mode=OneWay}" />
+                <TextBlock Text="{Binding ProgressText}" Margin="0,4,0,0" />
+            </StackPanel>
+        </Grid>
+
+        <DataGrid ItemsSource="{Binding Results}" AutoGenerateColumns="False" IsReadOnly="True">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Address" Binding="{Binding SlaveAddress}" Width="70" />
+                <DataGridTextColumn Header="Line settings" Binding="{Binding LineSetting}" Width="120" />
+                <DataGridTextColumn Header="Non-standard" Binding="{Binding NonStandardFormat}" Width="95" />
+                <DataGridTextColumn Header="Confirmed" Binding="{Binding Confirmed}" Width="85" />
+                <DataGridTextColumn Header="Found by" Binding="{Binding DiscoveryMode}" Width="130" />
+                <DataGridTextColumn Header="Answer" Binding="{Binding ProbeOutcome}" Width="130" />
+                <DataGridTextColumn Header="Exception" Binding="{Binding ExceptionCode}" Width="140" />
+                <DataGridTextColumn Header="Identification" Binding="{Binding Identification.Detail}" Width="*" />
+                <DataGridTextColumn Header="Response"
+                                    Binding="{Binding ResponseTime, StringFormat=ss\\.fff}"
+                                    Width="80" />
+            </DataGrid.Columns>
+        </DataGrid>
+    </DockPanel>
+</Window>

@@ -1,4 +1,5 @@
 using EsModbus.Core.Audit;
+using EsModbus.Core.Discovery;
 using EsModbus.Core.Engine;
 using EsModbus.Core.Historian;
 using EsModbus.Core.Profiles;
@@ -17,6 +18,7 @@ public sealed class AppServices : IDisposable
         Settings = new AppSettingsStore(Root);
         Profiles = new ProfileStore(StorageLocations.ProfilesDirectory(Root));
         Workspaces = new WorkspaceStore(StorageLocations.WorkspacesDirectory(Root));
+        FinderOptions = new FinderOptionsStore(Root);
         Clock = new SystemClock();
     }
 
@@ -29,6 +31,9 @@ public sealed class AppServices : IDisposable
     public ProfileStore Profiles { get; }
 
     public WorkspaceStore Workspaces { get; }
+
+    /// <summary>The Device Finder's saved axes and timings.</summary>
+    public FinderOptionsStore FinderOptions { get; }
 
     public Workspace? CurrentWorkspace { get; private set; }
 

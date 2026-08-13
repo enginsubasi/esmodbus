@@ -1,3 +1,4 @@
+using EsModbus.Core.Tests.Time;
 using EsModbus.Core.Transport;
 
 namespace EsModbus.Core.Tests.Transport;
@@ -20,6 +21,8 @@ public sealed class FakeSerialTransport : ISerialTransport
     private readonly Queue<ScriptStep> script = new();
     private byte[] current = [];
     private int currentOffset;
+    private FakeClock? trickleClock;
+    private TimeSpan trickleInterval;
 
     public List<byte[]> Written { get; } = [];
 
@@ -35,6 +38,21 @@ public sealed class FakeSerialTransport : ISerialTransport
 
     public void EnqueuePortLoss() =>
         script.Enqueue(new ScriptStep(ScriptKind.PortLoss, []));
+
+    /// <summary>
+    /// Delivers one byte per <see cref="Read"/> call, <paramref name="interval"/>
+    /// apart, and charges <paramref name="clock"/> for the wait. The
+    /// <see cref="ISerialTransport"/> contract lets every call consume its whole
+    /// timeout, so a caller that hands each read the full timeout costs one timeout
+    /// per byte rather than one per transaction. A line trickling bytes at just
+    /// under that interval is the case where that difference is seconds, and the
+    /// default mode — every byte in a single read — cannot show it.
+    /// </summary>
+    public void Trickle(FakeClock clock, TimeSpan interval)
+    {
+        trickleClock = clock;
+        trickleInterval = interval;
+    }
 
     public void Open()
     {
@@ -66,6 +84,21 @@ public sealed class FakeSerialTransport : ISerialTransport
         {
             throw new IOException("Port is not open.");
         }
+
+        if (trickleClock is not null)
+        {
+            if (trickleInterval > timeout)
+            {
+                // The next byte had not arrived when the caller's timeout elapsed,
+                // and the wait is charged either way.
+                trickleClock.Advance(timeout);
+                return 0;
+            }
+
+            trickleClock.Advance(trickleInterval);
+            count = Math.Min(count, 1);
+        }
+
         if (currentOffset >= current.Length)
         {
             if (script.Count == 0)

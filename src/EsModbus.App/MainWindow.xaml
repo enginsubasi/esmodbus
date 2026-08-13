@@ -21,6 +21,7 @@
             <Separator />
             <Button Content="Profiles…" Command="{Binding OpenProfileEditorCommand}" />
             <Button Content="Workspaces…" Command="{Binding OpenWorkspaceEditorCommand}" />
+            <Button Content="Find Devices…" Command="{Binding OpenDeviceFinderCommand}" />
             <Button Content="Settings…" Command="{Binding OpenSettingsCommand}" />
         </ToolBar>
 

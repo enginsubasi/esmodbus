@@ -23,6 +23,19 @@ public static class RtuFramer
         return ModbusCrc.Append(payload);
     }
 
+    /// <summary>
+    /// The shortest request in the protocol: slave id, function code, CRC. There is
+    /// no address and no quantity — the slave answers with whatever it calls itself.
+    /// </summary>
+    public static byte[] BuildReportServerIdRequest(byte slaveId)
+    {
+        Span<byte> payload = stackalloc byte[2];
+        payload[0] = slaveId;
+        payload[1] = (byte)FunctionCode.ReportServerId;
+
+        return ModbusCrc.Append(payload);
+    }
+
     public static bool IsExceptionFunctionCode(byte raw) => (raw & ExceptionFlag) != 0;
 
     public static byte[] ParseReadResponse(

@@ -25,9 +25,49 @@ public sealed class EngineHostOptions
 
     /// <summary>A Good sample older than this is downgraded to Stale.</summary>
     public TimeSpan StaleAfter { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How each worker waits between ticks. Null means <see cref="Thread.Sleep(TimeSpan)"/>,
+    /// which is what production wants. Injected for the same reason
+    /// <c>transportFactory</c> is: a test that starts real workers would otherwise
+    /// spend the worker's idle second per channel in real time, and no test in this
+    /// solution waits in real time.
+    /// </summary>
+    public Action<TimeSpan>? WorkerSleep { get; set; }
 }
 
 public sealed record ChannelHandle(string Id, ChannelWorker Worker, ChannelStats Stats);
+
+/// <summary>
+/// Exclusive use of one COM port, borrowed from the channels that own it. A
+/// <see cref="ChannelWorker"/> owns its port exclusively and RS-485 is half-duplex,
+/// so a scan and a running channel on the same port are a bus collision, not a race
+/// that locking resolves. Dispose restarts whatever was running when the lease was
+/// taken; leaving a channel stopped after a scan is a defect, so callers put this in
+/// a <c>using</c> or a <c>finally</c> and never in a bare block.
+/// </summary>
+public sealed class PortLease : IDisposable
+{
+    private readonly List<ChannelWorker> restart;
+    private bool released;
+
+    internal PortLease(List<ChannelWorker> restart) => this.restart = restart;
+
+    public void Dispose()
+    {
+        if (released)
+        {
+            return;
+        }
+
+        released = true;
+
+        foreach (ChannelWorker worker in restart)
+        {
+            worker.Start();
+        }
+    }
+}
 
 /// <summary>
 /// Everything the UI talks to: one worker per channel, the shared tag cache, the
@@ -79,7 +119,7 @@ public sealed class EngineHost : IDisposable
             var stats = new ChannelStats();
             var worker = new ChannelWorker(
                 config, profiles, () => factory(config), Cache, stats, clock,
-                auditLog: auditLog, user: user);
+                sleep: options.WorkerSleep, auditLog: auditLog, user: user);
 
             worker.WriteCompleted += OnWriteCompleted;
             channels.Add(new ChannelHandle(config.Id, worker, stats));
@@ -213,6 +253,58 @@ public sealed class EngineHost : IDisposable
 
         historian.Flush();
         auditLog?.Flush();
+    }
+
+    /// <summary>
+    /// Stops every channel on <paramref name="portName"/> and hands the port to the
+    /// caller. Returns null, with <paramref name="reason"/> explaining why, when a
+    /// worker did not release the port — rejected with a clear message rather than
+    /// attempted anyway and left to silently corrupt the bus. Anything already
+    /// stopped stays stopped when the lease is disposed.
+    ///
+    /// OrdinalIgnoreCase: Windows treats <c>com3</c> and <c>COM3</c> as one port, and
+    /// a channel missed because of case is a channel still driving the bus during a
+    /// scan.
+    /// </summary>
+    public PortLease? TryAcquirePort(string portName, out string reason)
+    {
+        List<ChannelWorker> matching =
+        [
+            .. channels
+                .Select(handle => handle.Worker)
+                .Where(worker => string.Equals(
+                    worker.PortName, portName, StringComparison.OrdinalIgnoreCase)),
+        ];
+
+        List<ChannelWorker> restart = [];
+
+        foreach (ChannelWorker worker in matching)
+        {
+            bool wasRunning = !worker.IsPortReleased;
+            worker.Stop();
+
+            if (!worker.IsPortReleased)
+            {
+                // Put back whatever this attempt already stopped: a failed
+                // acquisition must leave the engine exactly as it found it.
+                foreach (ChannelWorker started in restart)
+                {
+                    started.Start();
+                }
+
+                reason = $"Channel on {worker.PortName} did not release the port; " +
+                    "stop it and try again.";
+                return null;
+            }
+
+            if (wasRunning)
+            {
+                restart.Add(worker);
+            }
+        }
+
+        reason = string.Empty;
+        return new PortLease(restart);
     }
 
     /// <summary>
