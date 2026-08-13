@@ -1,6 +1,6 @@
 # esmodbus Device Finder Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Find Modbus RTU slaves on a serial port whose baud rate, character format and slave address are unknown, and report what answered and at which settings — without ever issuing a write.
 
@@ -151,7 +151,7 @@ tests/EsModbus.Core.Tests/
 - Consumes: `SerialSettings` (existing).
 - Produces: `CharacterFormat` enum (`EightEvenOne`, `EightOddOne`, `EightNoneTwo`, `EightNoneOne`); `readonly record struct LineSetting(int BaudRate, CharacterFormat Format)`; `SerialFormats.All`, `SerialFormats.StandardBaudRates`, `SerialFormats.Display(CharacterFormat)`, `SerialFormats.IsStandard(CharacterFormat)`, `SerialFormats.With(SerialSettings template, int baudRate, CharacterFormat format)`, `SerialFormats.TryFrom(SerialSettings, out CharacterFormat)`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/EsModbus.Core.Tests/Transport/SerialFormatsTests.cs`:
 
@@ -265,12 +265,12 @@ public class SerialFormatsTests
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `dotnet test --filter SerialFormatsTests`
 Expected: build failure — `CharacterFormat`, `SerialFormats` and `LineSetting` do not exist.
 
-- [ ] **Step 3: Write the implementation**
+- [x] **Step 3: Write the implementation**
 
 Create `src/EsModbus.Core/Transport/CharacterFormat.cs`:
 
@@ -381,17 +381,17 @@ public static class SerialFormats
 }
 ```
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `dotnet test --filter SerialFormatsTests`
 Expected: PASS, 10 tests.
 
-- [ ] **Step 5: Run the whole suite and build**
+- [x] **Step 5: Run the whole suite and build**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings; 315 existing tests still pass alongside the new ones.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/EsModbus.Core/Transport/CharacterFormat.cs tests/EsModbus.Core.Tests/Transport/SerialFormatsTests.cs
@@ -412,7 +412,7 @@ git commit -m "feat: add character formats and line settings for discovery"
 - Consumes: `ModbusCrc.Append`, `RtuFramer.ParseReadResponse` (existing).
 - Produces: `FunctionCode.ReportServerId = 0x11`; `static byte[] RtuFramer.BuildReportServerIdRequest(byte slaveId)`; `byte[] ModbusRtuClient.ReportServerId(byte slaveId)`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/EsModbus.Core.Tests/Protocol/RtuFramerReportServerIdTests.cs`:
 
@@ -478,12 +478,12 @@ public class RtuFramerReportServerIdTests
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `dotnet test --filter RtuFramerReportServerIdTests`
 Expected: build failure — `BuildReportServerIdRequest` and `ReportServerId` do not exist.
 
-- [ ] **Step 3: Add the function code**
+- [x] **Step 3: Add the function code**
 
 In `src/EsModbus.Core/Protocol/FunctionCode.cs`, add to the enum after `WriteMultipleRegisters`:
 
@@ -499,7 +499,7 @@ In `src/EsModbus.Core/Protocol/FunctionCode.cs`, add to the enum after `WriteMul
     ReportServerId = 0x11,
 ```
 
-- [ ] **Step 4: Add the frame builder**
+- [x] **Step 4: Add the frame builder**
 
 In `src/EsModbus.Core/Protocol/RtuFramer.cs`, add after `BuildReadRequest`:
 
@@ -518,7 +518,7 @@ In `src/EsModbus.Core/Protocol/RtuFramer.cs`, add after `BuildReadRequest`:
     }
 ```
 
-- [ ] **Step 5: Add the client transaction**
+- [x] **Step 5: Add the client transaction**
 
 In `src/EsModbus.Core/Protocol/ModbusRtuClient.cs`, change the private `Transact` so the request bytes are a parameter, and add the public method. Replace the existing `Transact` declaration line and its first two statements:
 
@@ -566,17 +566,17 @@ In `src/EsModbus.Core/Protocol/ModbusRtuClient.cs`, change the private `Transact
 
 The old four-argument `Transact` body is now the two-argument overload; delete the duplicated body so only the delegating one-liner and the new overload remain.
 
-- [ ] **Step 6: Run the tests**
+- [x] **Step 6: Run the tests**
 
 Run: `dotnet test --filter "RtuFramerReportServerIdTests|ModbusRtuClientTests|RtuFramerTests"`
 Expected: PASS. The existing read tests still pass because the refactor only moved where the request bytes come from.
 
-- [ ] **Step 7: Run the whole suite**
+- [x] **Step 7: Run the whole suite**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add src/EsModbus.Core/Protocol tests/EsModbus.Core.Tests/Protocol/RtuFramerReportServerIdTests.cs
@@ -601,7 +601,7 @@ git commit -m "feat: add Report Server ID request and transaction"
   - `static ProbeResult ProbeStrategy.Classify(byte slaveId, ReadOnlySpan<byte> frame, TimeSpan elapsed)`
   - `static TimeSpan ProbeStrategy.TimeoutFor(int baudRate, int minMs, int marginMs)`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/EsModbus.Core.Tests/Discovery/ProbeStrategyTests.cs`:
 
@@ -774,12 +774,12 @@ public class ProbeStrategyTests
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `dotnet test --filter ProbeStrategyTests`
 Expected: build failure — namespace `EsModbus.Core.Discovery` does not exist.
 
-- [ ] **Step 3: Write the implementation**
+- [x] **Step 3: Write the implementation**
 
 Create `src/EsModbus.Core/Discovery/ProbeStrategy.cs`:
 
@@ -994,17 +994,17 @@ public static class ProbeStrategy
 }
 ```
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `dotnet test --filter ProbeStrategyTests`
 Expected: PASS, 12 tests.
 
-- [ ] **Step 5: Run the whole suite**
+- [x] **Step 5: Run the whole suite**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/EsModbus.Core/Discovery/ProbeStrategy.cs tests/EsModbus.Core.Tests/Discovery/ProbeStrategyTests.cs
@@ -1028,7 +1028,7 @@ git commit -m "feat: add the discovery probe and its hit criteria"
   - `static IReadOnlyList<ObservedFrame> PassiveListener.ExtractFrames(ReadOnlySpan<byte> chunk, DateTimeOffset seenUtc)`
 - Test helper produced: `sealed class SteppingClock(DateTimeOffset start, TimeSpan step) : IClock` — advances by `step` on every `UtcNow` read, so a loop bounded by wall-clock time terminates in a test without anything waiting in real time.
 
-- [ ] **Step 1: Write the test helper**
+- [x] **Step 1: Write the test helper**
 
 Create `tests/EsModbus.Core.Tests/Time/SteppingClock.cs`:
 
@@ -1058,7 +1058,7 @@ public sealed class SteppingClock(DateTimeOffset start, TimeSpan step) : IClock
 }
 ```
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 Create `tests/EsModbus.Core.Tests/Discovery/PassiveListenerTests.cs`:
 
@@ -1180,12 +1180,12 @@ public class PassiveListenerTests
 }
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [x] **Step 3: Run the test to verify it fails**
 
 Run: `dotnet test --filter PassiveListenerTests`
 Expected: build failure — `PassiveListener` and `ObservedFrame` do not exist.
 
-- [ ] **Step 4: Write the implementation**
+- [x] **Step 4: Write the implementation**
 
 Create `src/EsModbus.Core/Discovery/PassiveListener.cs`:
 
@@ -1307,17 +1307,17 @@ public static class PassiveListener
 }
 ```
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [x] **Step 5: Run the test to verify it passes**
 
 Run: `dotnet test --filter PassiveListenerTests`
 Expected: PASS, 7 tests.
 
-- [ ] **Step 6: Run the whole suite**
+- [x] **Step 6: Run the whole suite**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/EsModbus.Core/Discovery/PassiveListener.cs tests/EsModbus.Core.Tests/Discovery/PassiveListenerTests.cs tests/EsModbus.Core.Tests/Time/SteppingClock.cs
@@ -1350,7 +1350,7 @@ git commit -m "feat: add the passive listener and its raw framing"
   - `sealed record DeviceIdentification(string Source, string Detail)`
   - `sealed record FinderResult` with `SlaveAddress`, `SerialSettings`, `LineSetting`, `NonStandardFormat`, `Confirmed`, `DiscoveryMode`, `ProbeOutcome`, `ExceptionCode`, `Identification`, `FirstSeen`, `ResponseTime`
 
-- [ ] **Step 1: Write the failing options test**
+- [x] **Step 1: Write the failing options test**
 
 Create `tests/EsModbus.Core.Tests/Discovery/FinderOptionsTests.cs`:
 
@@ -1446,7 +1446,7 @@ public class FinderOptionsTests
 }
 ```
 
-- [ ] **Step 2: Write the failing ordering test**
+- [x] **Step 2: Write the failing ordering test**
 
 Create `tests/EsModbus.Core.Tests/Discovery/FinderOrderingTests.cs`:
 
@@ -1568,12 +1568,12 @@ public class FinderOrderingTests
 }
 ```
 
-- [ ] **Step 3: Run both tests to verify they fail**
+- [x] **Step 3: Run both tests to verify they fail**
 
 Run: `dotnet test --filter "FinderOptionsTests|FinderOrderingTests"`
 Expected: build failure — `FinderOptions` and `FinderOrdering` do not exist.
 
-- [ ] **Step 4: Write `FinderOptions`**
+- [x] **Step 4: Write `FinderOptions`**
 
 Create `src/EsModbus.Core/Discovery/FinderOptions.cs`:
 
@@ -1708,7 +1708,7 @@ public sealed class FinderOptions
 }
 ```
 
-- [ ] **Step 5: Write `FinderOrdering`**
+- [x] **Step 5: Write `FinderOrdering`**
 
 Create `src/EsModbus.Core/Discovery/FinderOrdering.cs`:
 
@@ -1811,7 +1811,7 @@ public static class FinderOrdering
 }
 ```
 
-- [ ] **Step 6: Write `FinderResult` and `FinderProgress`**
+- [x] **Step 6: Write `FinderResult` and `FinderProgress`**
 
 Create `src/EsModbus.Core/Discovery/FinderResult.cs`:
 
@@ -1911,17 +1911,17 @@ public sealed record FinderProgress(
 }
 ```
 
-- [ ] **Step 7: Run the tests to verify they pass**
+- [x] **Step 7: Run the tests to verify they pass**
 
 Run: `dotnet test --filter "FinderOptionsTests|FinderOrderingTests"`
 Expected: PASS, 18 tests.
 
-- [ ] **Step 8: Run the whole suite**
+- [x] **Step 8: Run the whole suite**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green.
 
-- [ ] **Step 9: Commit**
+- [x] **Step 9: Commit**
 
 ```bash
 git add src/EsModbus.Core/Discovery tests/EsModbus.Core.Tests/Discovery
@@ -1946,7 +1946,7 @@ git commit -m "feat: add finder options, ordering, result and progress types"
   - `static DeviceIdentification? DeviceIdentifier.Identify(ModbusRtuClient client, byte slaveId, string profileId, DiscoveryHints? hints)`
   - `static string DeviceIdentifier.DecodeServerId(byte[] payload)`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/EsModbus.Core.Tests/Discovery/DeviceIdentifierTests.cs`:
 
@@ -2118,12 +2118,12 @@ public class DeviceIdentifierTests
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `dotnet test --filter DeviceIdentifierTests`
 Expected: build failure — `DiscoveryHints`, `IdentificationRegister`, `DeviceProfile.Discovery` and `DeviceIdentifier` do not exist.
 
-- [ ] **Step 3: Extend `DeviceProfile`**
+- [x] **Step 3: Extend `DeviceProfile`**
 
 In `src/EsModbus.Core/Profiles/DeviceProfile.cs`, add `using EsModbus.Core.Transport;` to the usings, then add these two classes above `DeviceProfile` and the property inside it:
 
@@ -2174,7 +2174,7 @@ Inside `DeviceProfile`, after `MaxRegistersPerRequest`:
     public DiscoveryHints? Discovery { get; set; }
 ```
 
-- [ ] **Step 4: Write `DeviceIdentifier`**
+- [x] **Step 4: Write `DeviceIdentifier`**
 
 Create `src/EsModbus.Core/Discovery/DeviceIdentifier.cs`:
 
@@ -2295,17 +2295,17 @@ public static class DeviceIdentifier
 }
 ```
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [x] **Step 5: Run the test to verify it passes**
 
 Run: `dotnet test --filter DeviceIdentifierTests`
 Expected: PASS, 10 tests.
 
-- [ ] **Step 6: Run the whole suite**
+- [x] **Step 6: Run the whole suite**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green. `ProfileStoreTests` and `ProfileValidatorTests` still pass — `Discovery` is nullable and absent from every existing profile file.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/EsModbus.Core/Profiles/DeviceProfile.cs src/EsModbus.Core/Discovery/DeviceIdentifier.cs tests/EsModbus.Core.Tests/Discovery/DeviceIdentifierTests.cs
@@ -2328,7 +2328,7 @@ git commit -m "feat: add profile discovery hints and the identification chain"
   - `IReadOnlyList<FinderResult> DeviceFinder.Scan(FinderOptions options, IProgress<FinderProgress>? progress = null, CancellationToken token = default)`
 - Test helper produced: `FakeModbusBus` — a virtual RS-485 segment. `Slaves` holds `FakeSlave` records; `Create(SerialSettings)` returns an `ISerialTransport` that answers any probe addressed to a slave whose address *and* line setting match, and stays silent otherwise. Hand-scripting 7 904 probes is not possible; this is.
 
-- [ ] **Step 1: Write the test helper**
+- [x] **Step 1: Write the test helper**
 
 Create `tests/EsModbus.Core.Tests/Discovery/FakeModbusBus.cs`:
 
@@ -2501,7 +2501,7 @@ public sealed class FakeModbusBus
 }
 ```
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 Create `tests/EsModbus.Core.Tests/Discovery/DeviceFinderTests.cs`:
 
@@ -2808,12 +2808,12 @@ public class DeviceFinderTests
 
 Add `using EsModbus.Core.Tests.Transport;` to the file's usings for `FakeSerialTransport`.
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [x] **Step 3: Run the test to verify it fails**
 
 Run: `dotnet test --filter DeviceFinderTests`
 Expected: build failure — `DeviceFinder` does not exist.
 
-- [ ] **Step 4: Write the implementation**
+- [x] **Step 4: Write the implementation**
 
 Create `src/EsModbus.Core/Discovery/DeviceFinder.cs`:
 
@@ -3200,17 +3200,17 @@ public sealed class DeviceFinder(
 }
 ```
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [x] **Step 5: Run the test to verify it passes**
 
 Run: `dotnet test --filter DeviceFinderTests`
 Expected: PASS, 17 tests.
 
-- [ ] **Step 6: Run the whole suite**
+- [x] **Step 6: Run the whole suite**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/EsModbus.Core/Discovery/DeviceFinder.cs tests/EsModbus.Core.Tests/Discovery/FakeModbusBus.cs tests/EsModbus.Core.Tests/Discovery/DeviceFinderTests.cs
@@ -3234,7 +3234,7 @@ git commit -m "feat: add the device finder and its three scan stages"
   - `sealed class PortLease : IDisposable` (restarts the channels it stopped; idempotent)
   - `PortLease? EngineHost.TryAcquirePort(string portName, out string reason)`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/EsModbus.Core.Tests/Engine/EngineHostPortLeaseTests.cs`:
 
@@ -3407,12 +3407,12 @@ public class EngineHostPortLeaseTests
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `dotnet test --filter EngineHostPortLeaseTests`
 Expected: build failure — `PortLease`, `TryAcquirePort`, `IsPortReleased` and `PortName` do not exist.
 
-- [ ] **Step 3: Expose the port and its release state on the worker**
+- [x] **Step 3: Expose the port and its release state on the worker**
 
 In `src/EsModbus.Core/Engine/ChannelWorker.cs`, add after the `State` property:
 
@@ -3432,7 +3432,7 @@ In `src/EsModbus.Core/Engine/ChannelWorker.cs`, add after the `State` property:
     public bool IsPortReleased => thread is null;
 ```
 
-- [ ] **Step 4: Add the lease to `EngineHost`**
+- [x] **Step 4: Add the lease to `EngineHost`**
 
 In `src/EsModbus.Core/Engine/EngineHost.cs`, add above the `EngineHost` class:
 
@@ -3525,17 +3525,17 @@ And add this method to `EngineHost`, after `Stop()`:
     }
 ```
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [x] **Step 5: Run the test to verify it passes**
 
 Run: `dotnet test --filter EngineHostPortLeaseTests`
 Expected: PASS, 9 tests.
 
-- [ ] **Step 6: Run the whole suite**
+- [x] **Step 6: Run the whole suite**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green — in particular `EngineHostTests` and `ChannelWorkerTests`, which the two new members must not disturb.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/EsModbus.Core/Engine/ChannelWorker.cs src/EsModbus.Core/Engine/EngineHost.cs tests/EsModbus.Core.Tests/Engine/EngineHostPortLeaseTests.cs
@@ -3554,7 +3554,7 @@ git commit -m "feat: hand a COM port to a scan and give it back afterwards"
 - Consumes: `JsonStore.Read/Write`, `StoreLoadException`, `FinderOptions` (Task 5).
 - Produces: `sealed class FinderOptionsStore(string root)` with `FinderOptions Load()` and `void Save(FinderOptions options)`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/EsModbus.Core.Tests/Discovery/FinderOptionsStoreTests.cs`:
 
@@ -3648,12 +3648,12 @@ public class FinderOptionsStoreTests : IDisposable
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `dotnet test --filter FinderOptionsStoreTests`
 Expected: build failure — `FinderOptionsStore` does not exist.
 
-- [ ] **Step 3: Write the implementation**
+- [x] **Step 3: Write the implementation**
 
 Create `src/EsModbus.Core/Discovery/FinderOptionsStore.cs`:
 
@@ -3695,17 +3695,17 @@ public sealed class FinderOptionsStore(string root)
 }
 ```
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `dotnet test --filter FinderOptionsStoreTests`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 5: Run the whole suite**
+- [x] **Step 5: Run the whole suite**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/EsModbus.Core/Discovery/FinderOptionsStore.cs tests/EsModbus.Core.Tests/Discovery/FinderOptionsStoreTests.cs
@@ -3731,7 +3731,7 @@ There is no test project for `EsModbus.App`; this task's verification is the rea
 application, driven in Task 12. Everything decidable in Core has already been
 decided there — this class parses form fields, calls `Scan`, and marshals results.
 
-- [ ] **Step 1: Add the store to the composition root**
+- [x] **Step 1: Add the store to the composition root**
 
 In `src/EsModbus.App/AppServices.cs`, add `using EsModbus.Core.Discovery;` and, in the constructor after `Workspaces = ...`:
 
@@ -3745,7 +3745,7 @@ and the property after `Workspaces`:
     public FinderOptionsStore FinderOptions { get; }
 ```
 
-- [ ] **Step 2: Write the view model**
+- [x] **Step 2: Write the view model**
 
 Create `src/EsModbus.App/ViewModels/DeviceFinderViewModel.cs`:
 
@@ -4014,12 +4014,12 @@ public sealed partial class DeviceFinderViewModel : ObservableObject
 
 Delete the stray `BaudRates.GetType();` line from the format loop before building — it is called out here only so the loop's shape is unambiguous.
 
-- [ ] **Step 3: Build**
+- [x] **Step 3: Build**
 
 Run: `dotnet build`
 Expected: zero warnings. `uiDispatcher` is unused if the compiler says so — remove the field rather than suppressing it; `Progress<T>` already marshals.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/EsModbus.App/ViewModels/DeviceFinderViewModel.cs src/EsModbus.App/AppServices.cs
@@ -4040,7 +4040,7 @@ git commit -m "feat: add the device finder view model"
 - Consumes: `DeviceFinderViewModel` (Task 10).
 - Produces: `MainViewModel.OpenDeviceFinderCommand`; a `DeviceFinderWindow` reachable from the toolbar.
 
-- [ ] **Step 1: Write the window markup**
+- [x] **Step 1: Write the window markup**
 
 Create `src/EsModbus.App/Views/DeviceFinderWindow.xaml`:
 
@@ -4147,7 +4147,7 @@ The `Not` converter referenced above does not exist yet; replace the `IsEnabled`
 
 `StartScanCommand` is an `AsyncRelayCommand`, which disables itself while it runs, so no converter is needed at all.
 
-- [ ] **Step 2: Write the code-behind**
+- [x] **Step 2: Write the code-behind**
 
 Create `src/EsModbus.App/Views/DeviceFinderWindow.xaml.cs`:
 
@@ -4167,7 +4167,7 @@ public partial class DeviceFinderWindow : Window
 }
 ```
 
-- [ ] **Step 3: Add the command and the toolbar button**
+- [x] **Step 3: Add the command and the toolbar button**
 
 In `src/EsModbus.App/ViewModels/MainViewModel.cs`, after `OpenWorkspaceEditor`:
 
@@ -4186,12 +4186,12 @@ In `src/EsModbus.App/MainWindow.xaml`, in the toolbar after the Workspaces butto
             <Button Content="Find Devices…" Command="{Binding OpenDeviceFinderCommand}" />
 ```
 
-- [ ] **Step 4: Build**
+- [x] **Step 4: Build**
 
 Run: `dotnet build`
 Expected: zero warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/EsModbus.App/Views/DeviceFinderWindow.xaml src/EsModbus.App/Views/DeviceFinderWindow.xaml.cs src/EsModbus.App/ViewModels/MainViewModel.cs src/EsModbus.App/MainWindow.xaml
@@ -4211,12 +4211,12 @@ not start at all, and Phase 2's final task found three more defects by driving i
 This task is that gate for the Device Finder, and it comes before the docs so the
 docs describe what actually happened.
 
-- [ ] **Step 1: Launch the application**
+- [x] **Step 1: Launch the application**
 
 Run: `dotnet run --project src/EsModbus.App`
 Expected: the main window appears with a **Find Devices…** button in the toolbar.
 
-- [ ] **Step 2: Open the window and check its defaults**
+- [x] **Step 2: Open the window and check its defaults**
 
 Click **Find Devices…**. Confirm, through Windows UI Automation or by eye:
 - the read-only banner is visible and legible;
@@ -4226,7 +4226,7 @@ Click **Find Devices…**. Confirm, through Windows UI Automation or by eye:
 - **Listen before probing** is ticked and **Stop at first device** is not;
 - the port combo lists the machine's real ports, or is empty on a machine with none.
 
-- [ ] **Step 3: Scan with no hardware attached**
+- [x] **Step 3: Scan with no hardware attached**
 
 With no device connected, pick a port and press **Start scan**. Expected, and each
 one is a real defect if it does not hold:
@@ -4236,7 +4236,7 @@ one is a real defect if it does not hold:
 - with no port available at all, the status bar carries the reason and the window
   stays usable.
 
-- [ ] **Step 4: Scan a port a channel is using**
+- [x] **Step 4: Scan a port a channel is using**
 
 Open a workspace whose channel uses a real port, press **Start**, then open the
 finder and scan that same port. Expected:
@@ -4246,13 +4246,13 @@ finder and scan that same port. Expected:
 **A channel left stopped after the scan is a defect, not a cosmetic issue.** Fix it
 before continuing.
 
-- [ ] **Step 5: Record what was actually observed**
+- [x] **Step 5: Record what was actually observed**
 
 Write down which of the above were exercised and which could not be (a machine with
 no serial port cannot do step 4). Say so plainly in the commit message rather than
 implying more was verified than was.
 
-- [ ] **Step 6: Document the finder in `README.md`**
+- [x] **Step 6: Document the finder in `README.md`**
 
 Add a section after the writes section:
 
@@ -4283,7 +4283,7 @@ afterwards. Defaults live in `%AppData%\EsModbus\finder.json`; results are sessi
 state and are not saved.
 ```
 
-- [ ] **Step 7: Document the invariants in `CLAUDE.md`**
+- [x] **Step 7: Document the invariants in `CLAUDE.md`**
 
 Add a section after the writes section:
 
@@ -4321,12 +4321,12 @@ shared core but not yet enabled in esmodR0001, and no register reports a model i
 Track that against the esmod repository rather than working around it here.
 ```
 
-- [ ] **Step 8: Run the whole suite one last time**
+- [x] **Step 8: Run the whole suite one last time**
 
 Run: `dotnet build` then `dotnet test`
 Expected: zero warnings, all green.
 
-- [ ] **Step 9: Commit**
+- [x] **Step 9: Commit**
 
 ```bash
 git add README.md CLAUDE.md
