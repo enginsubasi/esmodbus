@@ -1,7 +1,7 @@
 <Window x:Class="EsModbus.App.Views.ConfirmWriteWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Confirm write" Height="230" Width="420"
+        Title="Confirm write" SizeToContent="Height" Width="420"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
     <DockPanel Margin="14">
         <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal"
@@ -15,6 +15,8 @@
             <TextBlock Text="{Binding Summary}" FontWeight="Bold" />
             <TextBlock Text="{Binding Change}" FontSize="16" Margin="0,10,0,0" />
             <TextBlock Text="{Binding RawLine}" Foreground="#555" Margin="0,10,0,0" />
+            <TextBlock Text="{Binding Note}" FontWeight="SemiBold" TextWrapping="Wrap"
+                       Margin="0,10,0,0" />
             <TextBlock Margin="0,14,0,0" TextWrapping="Wrap" Foreground="#555"
                        Text="This value will be sent to the device and read back to confirm what it actually holds." />
         </StackPanel>

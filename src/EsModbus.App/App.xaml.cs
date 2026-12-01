@@ -24,6 +24,14 @@ public partial class App : Application
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
 
+        // Windows sleeps in 15.6 ms steps by default unless some other process has
+        // asked for better, so the 2 ms inter-frame gap and a Burst period would
+        // depend on what else happens to be running. One millisecond resolution
+        // makes them what was asked for (a 100 ms burst measured 9 reads a second
+        // without it, 10 with it). Per process on Windows 10 2004 and later, and
+        // released in OnExit.
+        timerResolutionRaised = TimeBeginPeriod(1) == 0;
+
         Services = new AppServices();
 
         var window = new MainWindow();
@@ -128,7 +136,21 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         Services.Dispose();
+
+        if (timerResolutionRaised)
+        {
+            _ = TimeEndPeriod(1);
+        }
+
         base.OnExit(e);
     }
+
+    private bool timerResolutionRaised;
+
+    [System.Runtime.InteropServices.DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+    private static extern uint TimeBeginPeriod(uint milliseconds);
+
+    [System.Runtime.InteropServices.DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+    private static extern uint TimeEndPeriod(uint milliseconds);
 }
 

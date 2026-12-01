@@ -15,6 +15,8 @@ public partial class MainWindow : Window
         // Throttled to ~1 Hz by MainViewModel; only redrawn here when the
         // Trend tab is actually the one on screen - a redraw the user cannot
         // see is a wasted one.
+        viewModel.BurstRefreshRequested += (_, _) => viewModel.Burst.RenderInto(BurstPlot);
+
         viewModel.TrendRefreshRequested += (_, _) =>
         {
             if (TrendTab.IsSelected)
@@ -22,6 +24,31 @@ public partial class MainWindow : Window
                 viewModel.Trend?.RenderInto(TrendPlot);
             }
         };
+    }
+
+    /// <summary>
+    /// TreeView.SelectedItem is read-only and cannot be bound, so the selection is
+    /// handed to the view model here; it narrows the Live Values grid.
+    /// </summary>
+    private void OnTreeSelectionChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
+    {
+        if (DataContext is MainViewModel viewModel)
+        {
+            viewModel.SelectedNode = e.NewValue;
+        }
+    }
+
+    /// <summary>
+    /// The burst runs only while its tab is on screen: switching away hands the bus
+    /// back to normal polling. SelectionChanged bubbles up from the combo boxes
+    /// inside the tabs too, so only the TabControl's own event is acted on.
+    /// </summary>
+    private void OnMainTabChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (e.OriginalSource == sender && DataContext is MainViewModel viewModel)
+        {
+            viewModel.Burst.IsActive = BurstTab.IsSelected;
+        }
     }
 
     private void OnTrendTagChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -37,7 +64,8 @@ public partial class MainWindow : Window
     private void OnValueBeginningEdit(
         object sender, System.Windows.Controls.DataGridBeginningEditEventArgs e)
     {
-        if (e.Row.Item is ObservableTag tag && !tag.IsWritable)
+        // A Bool tag is switched with its button, never typed into.
+        if (e.Row.Item is ObservableTag tag && (!tag.IsWritable || tag.IsBool))
         {
             e.Cancel = true;
             return;

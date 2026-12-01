@@ -51,6 +51,18 @@ public sealed class ChannelWorker : IDisposable
 
     private readonly object stateGate = new();
 
+    /// <summary>
+    /// Guards <see cref="burst"/> and <see cref="burstBuffer"/>: set from the UI
+    /// thread, read by the worker thread on every tick.
+    /// </summary>
+    private readonly object burstGate = new();
+    private BurstRequest? burst;
+    private BurstBuffer? burstBuffer;
+    private DateTimeOffset nextBurstDue = DateTimeOffset.MinValue;
+
+    /// <summary>Longest single sleep while waiting for the next burst read, so Stop stays responsive.</summary>
+    private static readonly TimeSpan MaxBurstWait = TimeSpan.FromMilliseconds(100);
+
     private ISerialTransport? transport;
     private ModbusRtuClient? client;
     private CancellationTokenSource? cancellation;
@@ -128,6 +140,34 @@ public sealed class ChannelWorker : IDisposable
     public event EventHandler<WriteCompletedEventArgs>? WriteCompleted;
 
     public IReadOnlyList<TagKey> TagKeys => tagKeys;
+
+    /// <summary>
+    /// Replaces normal polling on this channel with repeated reads of one tag, or
+    /// with null returns to normal polling. Writes keep draining first either way.
+    /// Every other tag on the channel stops updating while a burst runs, and goes
+    /// stale if it runs long enough: that is the price of the bus time, and the
+    /// grid says so rather than hiding it.
+    /// </summary>
+    public void SetBurst(BurstRequest? request, BurstBuffer? buffer)
+    {
+        lock (burstGate)
+        {
+            burst = request is not null && buffer is not null ? request : null;
+            burstBuffer = burst is null ? null : buffer;
+            nextBurstDue = DateTimeOffset.MinValue;
+        }
+    }
+
+    public bool IsBursting
+    {
+        get
+        {
+            lock (burstGate)
+            {
+                return burst is not null;
+            }
+        }
+    }
 
     public void Start()
     {
@@ -258,6 +298,20 @@ public sealed class ChannelWorker : IDisposable
             }
         }
 
+        BurstRequest? activeBurst;
+        BurstBuffer? activeBuffer;
+
+        lock (burstGate)
+        {
+            activeBurst = burst;
+            activeBuffer = burstBuffer;
+        }
+
+        if (activeBurst is not null && activeBuffer is not null)
+        {
+            return RunBurst(activeBurst, activeBuffer) || writes.Count > 0;
+        }
+
         IReadOnlyList<string> due = scheduler.TakeDue();
 
         if (due.Count == 0)
@@ -300,6 +354,89 @@ public sealed class ChannelWorker : IDisposable
             }
         }
 
+        return true;
+    }
+
+    /// <summary>
+    /// One burst read, or a short wait when the next one is not due yet. Never
+    /// retried: a burst exists to show what the bus does right now, and a retry
+    /// would hide exactly the faults someone watching it is looking for. A failed
+    /// read is counted in the buffer and in <see cref="ChannelStats"/>.
+    /// </summary>
+    private bool RunBurst(BurstRequest request, BurstBuffer buffer)
+    {
+        DateTimeOffset now = clock.UtcNow;
+
+        if (now < nextBurstDue)
+        {
+            TimeSpan wait = nextBurstDue - now;
+            sleep(wait > MaxBurstWait ? MaxBurstWait : wait);
+            return true;
+        }
+
+        DeviceInstance? device = config.Devices.FirstOrDefault(candidate => string.Equals(
+            candidate.Id, request.DeviceInstanceId, StringComparison.OrdinalIgnoreCase));
+
+        ModbusRtuClient? active = client;
+
+        if (device is null || active is null)
+        {
+            buffer.AddError(device is null
+                ? $"Device '{request.DeviceInstanceId}' is not on this channel."
+                : "Channel has no open client.");
+            sleep(MaxBurstWait);
+            return true;
+        }
+
+        nextBurstDue = now + request.Interval;
+        TagDefinition tag = request.Tag;
+
+        try
+        {
+            TagSample sample;
+
+            if (tag.FunctionCode.IsBitFunction())
+            {
+                bool[] bits = active.ReadBits(device.SlaveId, tag.FunctionCode, tag.Address, 1);
+                sample = TagValueDecoder.DecodeBit(tag, bits, 0, clock.UtcNow);
+            }
+            else
+            {
+                ushort[] registers = active.ReadRegisters(
+                    device.SlaveId, tag.FunctionCode, tag.Address, (ushort)TagLayout.RegisterCount(tag));
+                sample = TagValueDecoder.DecodeRegisters(tag, registers, 0, clock.UtcNow);
+            }
+
+            stats.RecordSuccess(device.SlaveId);
+            buffer.Add(new BurstSample(sample.TimestampUtc, sample.Value));
+        }
+        catch (ModbusExceptionResponseException exception)
+        {
+            stats.RecordExceptionResponse(device.SlaveId);
+            buffer.AddError(exception.Message);
+        }
+        catch (ModbusTimeoutException exception)
+        {
+            stats.RecordTimeout(device.SlaveId);
+            buffer.AddError(exception.Message);
+        }
+        catch (ModbusCrcException exception)
+        {
+            stats.RecordCrcError(device.SlaveId);
+            buffer.AddError(exception.Message);
+        }
+        catch (ModbusFramingException exception)
+        {
+            stats.RecordFramingError(device.SlaveId);
+            buffer.AddError(exception.Message);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            HandlePortLoss(exception);
+            return true;
+        }
+
+        sleep(interFrameDelay);
         return true;
     }
 
@@ -480,6 +617,12 @@ public sealed class ChannelWorker : IDisposable
             // allowed on the wire.
             WriteCheck check = WritePolicy.Check(request.Tag, request.Value);
 
+            if (check.Allowed)
+            {
+                check = SlaveAddressPolicy.Check(
+                    config.Devices, request.DeviceInstanceId, request.Tag, request.Value);
+            }
+
             if (!check.Allowed)
             {
                 result = WriteOutcome.Rejected;
@@ -541,7 +684,14 @@ public sealed class ChannelWorker : IDisposable
             result = WriteOutcome.Written;
             reason = string.Empty;
 
-            if (request.Tag.Access == TagAccess.WriteOnly)
+            if (request.Tag.Role == TagRole.SlaveAddress)
+            {
+                // The device answered from its old address and is about to leave
+                // it, so a read-back sent there can only fail. The next poll at the
+                // new address is the confirmation; the cache keeps the last read.
+                reason = SlaveAddressPolicy.MovedReason;
+            }
+            else if (request.Tag.Access == TagAccess.WriteOnly)
             {
                 // A WriteOnly tag cannot be verified by definition, and pretending
                 // otherwise would be worse than saying so.
@@ -550,16 +700,13 @@ public sealed class ChannelWorker : IDisposable
             }
             else
             {
-                try
-                {
-                    readBackValue = ReadBack(active, device, request.Tag, key);
-                }
-                catch (ModbusProtocolException exception)
+                readBackValue = ReadBackWithRetry(active, device, request.Tag, key, out reason);
+
+                if (readBackValue.Length == 0)
                 {
                     // The write went out; what the device now holds is unknown. That
                     // is not a failed write, and recording it as one would mislead
                     // whoever reads the log later.
-                    reason = exception.Message;
                     MarkUncertain(key, request.Value);
                 }
             }
@@ -650,6 +797,10 @@ public sealed class ChannelWorker : IDisposable
                 current[0], request.Tag.BitIndex!.Value, request.Value != 0);
 
             sentValue = modified.ToString(CultureInfo.InvariantCulture);
+
+            // Two transactions back to back: the device needs the inter-frame
+            // silence after its own response before it will accept the next frame.
+            sleep(interFrameDelay);
             active.WriteSingleRegister(device.SlaveId, request.Tag.Address, modified);
 
             return;
@@ -670,6 +821,62 @@ public sealed class ChannelWorker : IDisposable
                 active.WriteMultipleRegisters(device.SlaveId, encoded.Address, encoded.Registers);
                 break;
         }
+    }
+
+    /// <summary>
+    /// The read-back under the same fault policy as the write: timeout, CRC and
+    /// framing faults are retried up to <see cref="ChannelConfig.RetryCount"/>,
+    /// an exception response is not. A device that persists a setting stalls
+    /// while it programs flash and drops the first frame after the write, so a
+    /// single attempt would report nearly every configuration write as
+    /// unconfirmed. Each attempt is preceded by the inter-frame silence the
+    /// device needs after its own response. Returns the read-back value, or an
+    /// empty string with <paramref name="reason"/> set when every attempt failed.
+    /// </summary>
+    private string ReadBackWithRetry(
+        ModbusRtuClient active,
+        DeviceInstance device,
+        TagDefinition tag,
+        TagKey key,
+        out string reason)
+    {
+        reason = string.Empty;
+
+        for (int attempt = 0; attempt < Math.Max(1, config.RetryCount); attempt++)
+        {
+            sleep(interFrameDelay);
+
+            try
+            {
+                string value = ReadBack(active, device, tag, key);
+                stats.RecordSuccess(device.SlaveId);
+                reason = string.Empty;
+                return value;
+            }
+            catch (ModbusExceptionResponseException exception)
+            {
+                stats.RecordExceptionResponse(device.SlaveId);
+                reason = exception.Message;
+                return string.Empty;
+            }
+            catch (ModbusTimeoutException exception)
+            {
+                stats.RecordTimeout(device.SlaveId);
+                reason = exception.Message;
+            }
+            catch (ModbusCrcException exception)
+            {
+                stats.RecordCrcError(device.SlaveId);
+                reason = exception.Message;
+            }
+            catch (ModbusFramingException exception)
+            {
+                stats.RecordFramingError(device.SlaveId);
+                reason = exception.Message;
+            }
+        }
+
+        return string.Empty;
     }
 
     /// <summary>

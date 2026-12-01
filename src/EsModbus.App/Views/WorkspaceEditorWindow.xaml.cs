@@ -8,6 +8,9 @@ public partial class WorkspaceEditorWindow : Window
     public WorkspaceEditorWindow()
     {
         InitializeComponent();
-        DataContext = new WorkspaceEditorViewModel(App.Services.Workspaces, App.Services.Profiles);
+        ViewModel = new WorkspaceEditorViewModel(App.Services.Workspaces, App.Services.Profiles);
+        DataContext = ViewModel;
     }
+
+    public WorkspaceEditorViewModel ViewModel { get; }
 }

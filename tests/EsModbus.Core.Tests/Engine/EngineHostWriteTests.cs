@@ -225,4 +225,18 @@ public class EngineHostWriteTests
 
         Assert.True(audit.Disposed);
     }
+
+    [Fact]
+    public void CheckWriteRefusesAnOutOfRangeSlaveAddress()
+    {
+        using EngineHost host = CreateHost(out RecordingAuditLog audit);
+        TagDefinition tag = WritableTag();
+        tag.Role = TagRole.SlaveAddress;
+
+        WriteCheck check = host.CheckWrite("meter-1", tag, 0);
+
+        Assert.False(check.Allowed);
+        Assert.Contains("1 to 247", check.Reason);
+        Assert.Equal(WriteOutcome.Rejected, Assert.Single(audit.Entries).Result);
+    }
 }

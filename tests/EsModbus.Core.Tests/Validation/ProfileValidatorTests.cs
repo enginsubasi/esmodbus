@@ -133,4 +133,57 @@ public class ProfileValidatorTests
 
         Assert.NotNull(ProfileValidator.Validate(profile));
     }
+
+    private static TagDefinition AddressTag(string name = "slaveAddress") => new()
+    {
+        Name = name,
+        Address = 16,
+        FunctionCode = FunctionCode.ReadHoldingRegisters,
+        DataType = ModbusDataType.UInt16,
+        Access = TagAccess.ReadWrite,
+        PollGroup = "default",
+        Role = TagRole.SlaveAddress,
+    };
+
+    [Fact]
+    public void AWritableUInt16HoldingRegisterIsAValidSlaveAddressTag()
+    {
+        DeviceProfile profile = Valid();
+        profile.Tags.Add(AddressTag());
+
+        Assert.Null(ProfileValidator.Validate(profile));
+    }
+
+    [Fact]
+    public void TwoSlaveAddressTagsAreRejected()
+    {
+        DeviceProfile profile = Valid();
+        profile.Tags.Add(AddressTag("a"));
+        profile.Tags.Add(AddressTag("b"));
+
+        Assert.Contains("Only one tag", ProfileValidator.Validate(profile));
+    }
+
+    [Fact]
+    public void ASlaveAddressTagMustBeWritable()
+    {
+        DeviceProfile profile = Valid();
+        TagDefinition tag = AddressTag();
+        tag.Access = TagAccess.ReadOnly;
+        profile.Tags.Add(tag);
+
+        Assert.Contains("writable", ProfileValidator.Validate(profile));
+    }
+
+    [Fact]
+    public void ASlaveAddressTagMustBeAUInt16HoldingRegister()
+    {
+        DeviceProfile profile = Valid();
+        TagDefinition tag = AddressTag();
+        tag.FunctionCode = FunctionCode.ReadCoils;
+        tag.DataType = ModbusDataType.Bool;
+        profile.Tags.Add(tag);
+
+        Assert.Contains("UInt16 holding register", ProfileValidator.Validate(profile));
+    }
 }

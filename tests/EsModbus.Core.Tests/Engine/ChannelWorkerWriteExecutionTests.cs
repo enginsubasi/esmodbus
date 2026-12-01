@@ -6,6 +6,7 @@ using EsModbus.Core.Protocol;
 using EsModbus.Core.Tests.Time;
 using EsModbus.Core.Tests.Transport;
 using EsModbus.Core.Transport;
+using EsModbus.Core.Validation;
 using EsModbus.Core.Values;
 using EsModbus.Core.Workspaces;
 
@@ -38,22 +39,40 @@ public class ChannelWorkerWriteExecutionTests
         PollGroup = "default",
     };
 
-    private static ChannelConfig Config(int retryCount = 1) => new()
+    private static ChannelConfig Config(int retryCount = 1, byte? neighbourSlaveId = null)
     {
-        Id = "bus-1",
-        Serial = new SerialSettings { PortName = "COM9" },
-        RetryCount = retryCount,
-        Devices =
-        [
-            new DeviceInstance
+        var config = new ChannelConfig
+        {
+            Id = "bus-1",
+            Serial = new SerialSettings { PortName = "COM9" },
+            RetryCount = retryCount,
+            Devices =
+            [
+                new DeviceInstance
+                {
+                    Id = "meter-1",
+                    DisplayName = "Meter 1",
+                    ProfileId = "p",
+                    SlaveId = 1,
+                },
+            ],
+        };
+
+        if (neighbourSlaveId is byte neighbour)
+        {
+            // Disabled, so the settle poll only ever talks to meter-1.
+            config.Devices.Add(new DeviceInstance
             {
-                Id = "meter-1",
-                DisplayName = "Meter 1",
+                Id = "meter-2",
+                DisplayName = "Meter 2",
                 ProfileId = "p",
-                SlaveId = 1,
-            },
-        ],
-    };
+                SlaveId = neighbour,
+                Enabled = false,
+            });
+        }
+
+        return config;
+    }
 
     private sealed class Harness
     {
@@ -69,17 +88,23 @@ public class ChannelWorkerWriteExecutionTests
 
         public int SleepCount { get; private set; }
 
+        /// <summary>How many frames had been written when each sleep happened.</summary>
+        public List<int> SleepsAtFrame { get; } = [];
+
         public TagDefinition Tag { get; init; } = WritableTag();
 
         /// <summary>One attempt by default, matching the channel default of 1.</summary>
         public int RetryCount { get; init; } = 1;
+
+        /// <summary>A second device on the same channel, at this address, when set.</summary>
+        public byte? NeighbourSlaveId { get; init; }
 
         public FakeSerialTransport Transport => Transports[0];
 
         public AuditEntry LastEntry => Audit.Entries[^1];
 
         public ChannelWorker Create() => new(
-            Config(RetryCount),
+            Config(RetryCount, NeighbourSlaveId),
             new Dictionary<string, DeviceProfile>
             {
                 ["p"] = new()
@@ -99,7 +124,11 @@ public class ChannelWorkerWriteExecutionTests
             Cache,
             Stats,
             Clock,
-            sleep: _ => SleepCount++,
+            sleep: _ =>
+            {
+                SleepCount++;
+                SleepsAtFrame.Add(Transports.Count == 0 ? -1 : Transport.Written.Count);
+            },
             auditLog: Audit,
             user: "tester");
 
@@ -445,5 +474,136 @@ public class ChannelWorkerWriteExecutionTests
             worker.RunOnce();
             Assert.True(written.SleepCount > before, "successful write did not sleep");
         }
+    }
+
+    [Fact]
+    public void ATimedOutReadBackIsRetriedAndThenConfirms()
+    {
+        var harness = new Harness { RetryCount = 3 };
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(WriteEcho(238));
+        harness.Transport.EnqueueTimeout();
+        harness.Transport.EnqueueResponse(ReadEcho(238));
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Written, entry.Result);
+        Assert.Equal("238", entry.ReadBackValue);
+        Assert.Equal("", entry.Reason);
+        Assert.Equal(3, harness.Transport.Written.Count);
+
+        Assert.True(harness.Cache.TryGet(Key, out TagSample sample));
+        Assert.Equal(TagQuality.Good, sample.Quality);
+    }
+
+    [Fact]
+    public void AReadBackThatTimesOutOnEveryAttemptIsSentButNotConfirmed()
+    {
+        var harness = new Harness { RetryCount = 2 };
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(WriteEcho(238));
+        harness.Transport.EnqueueTimeout();
+        harness.Transport.EnqueueTimeout();
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        Assert.Equal(WriteOutcome.Written, harness.LastEntry.Result);
+        Assert.Equal("", harness.LastEntry.ReadBackValue);
+        Assert.NotEqual("", harness.LastEntry.Reason);
+        Assert.Equal(3, harness.Transport.Written.Count);
+    }
+
+    [Fact]
+    public void AnExceptionResponseToTheReadBackIsNotRetried()
+    {
+        var harness = new Harness { RetryCount = 3 };
+        using ChannelWorker worker = harness.Settled();
+        harness.Transport.EnqueueResponse(WriteEcho(238));
+        harness.Transport.EnqueueResponse(ModbusCrc.Append([0x01, 0x83, 0x02]));
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        Assert.Equal(2, harness.Transport.Written.Count);
+        Assert.Equal(WriteOutcome.Written, harness.LastEntry.Result);
+        Assert.Equal("", harness.LastEntry.ReadBackValue);
+    }
+
+    [Fact]
+    public void TheReadBackWaitsForTheInterFrameGapAfterTheWrite()
+    {
+        var harness = new Harness();
+        using ChannelWorker worker = harness.Settled();
+        harness.SleepsAtFrame.Clear();
+        harness.Transport.EnqueueResponse(WriteEcho(238));
+        harness.Transport.EnqueueResponse(ReadEcho(238));
+
+        worker.EnqueueWrite(Request(harness.Tag, 238));
+        worker.RunOnce();
+
+        // A sleep while exactly one frame, the write, had been sent.
+        Assert.Contains(1, harness.SleepsAtFrame);
+    }
+
+    [Fact]
+    public void AReadModifyWriteWaitsBetweenItsReadAndItsWrite()
+    {
+        TagDefinition tag = WritableTag();
+        tag.DataType = ModbusDataType.Bool;
+        tag.BitIndex = 2;
+        var harness = new Harness { Tag = tag };
+        using ChannelWorker worker = harness.Settled(initialValue: 0);
+        harness.SleepsAtFrame.Clear();
+        harness.Transport.EnqueueResponse(ReadEcho(0));
+        harness.Transport.EnqueueResponse(WriteEcho(4));
+        harness.Transport.EnqueueResponse(ReadEcho(4));
+
+        worker.EnqueueWrite(Request(tag, 1));
+        worker.RunOnce();
+
+        Assert.Equal(WriteOutcome.Written, harness.LastEntry.Result);
+        Assert.Contains(1, harness.SleepsAtFrame);
+        Assert.Contains(2, harness.SleepsAtFrame);
+    }
+
+    private static TagDefinition AddressTag()
+    {
+        TagDefinition tag = WritableTag();
+        tag.Role = TagRole.SlaveAddress;
+        return tag;
+    }
+
+    [Fact]
+    public void ASlaveAddressWriteSkipsTheReadBack()
+    {
+        var harness = new Harness { Tag = AddressTag() };
+        using ChannelWorker worker = harness.Settled(initialValue: 1);
+        harness.Transport.EnqueueResponse(WriteEcho(4));
+
+        worker.EnqueueWrite(Request(harness.Tag, 4));
+        worker.RunOnce();
+
+        Assert.Single(harness.Transport.Written);
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Written, entry.Result);
+        Assert.Equal(SlaveAddressPolicy.MovedReason, entry.Reason);
+        Assert.Equal("", entry.ReadBackValue);
+    }
+
+    [Fact]
+    public void TheWorkerRefusesACollidingSlaveAddress()
+    {
+        var harness = new Harness { Tag = AddressTag(), NeighbourSlaveId = 4 };
+        using ChannelWorker worker = harness.Settled(initialValue: 1);
+
+        worker.EnqueueWrite(Request(harness.Tag, 4));
+        worker.RunOnce();
+
+        Assert.Empty(harness.Transport.Written);
+        Assert.Equal(WriteOutcome.Rejected, harness.LastEntry.Result);
+        Assert.Contains("meter-2", harness.LastEntry.Reason);
     }
 }

@@ -107,6 +107,22 @@ every serious Phase 1 defect was a check present on one side of a component
 boundary and absent on the other. Two callers sharing one implementation cannot
 drift; two implementations will. Do not add a second rule set.
 
+Every write from the grid goes through a confirmation dialog showing old value,
+new value and the raw register value — with one exception. A writable `Bool`
+tag is a button in the Value cell and writes on one click, without the dialog:
+decided 2026-12-01 for bench use, because switching an output is harmless and
+undone by the next click. The button writes the opposite of the device's last
+reported value and shows only what the device reports, never its own click
+state. It is disabled while the value is unknown and refuses to queue on a
+channel that is not connected. Do not extend the exemption to numeric tags: a
+mistyped setting is persisted by many devices and can drop one off the bus.
+
+A tag with `Role: SlaveAddress` moves its device. `SlaveAddressPolicy` (both
+sides of the write path) refuses an address outside 1..247 or one already used
+on the channel; the worker skips the read-back, which would go to the address
+the device just left; the App moves the device in the workspace, saves, reloads
+and reports whether it answers at the new address within five seconds.
+
 `RunOnce` drains a write queue before `PollScheduler.TakeDue()`, capped at
 `MaxWritesPerTick` (4), so an operator holding a key down cannot stop the bus
 reading anything. Writes are still one-at-a-time on the worker's own thread.
@@ -132,6 +148,15 @@ because FC 05, 06 and 16 are idempotent — the same frame twice leaves the same
 register value. Each fault increments its own counter; do not collapse them into
 one, because Channel Health is what a technician reads to tell a cabling fault
 from a device refusing a request.
+
+The read-back follows the same rule: a timeout, CRC or framing error is retried
+up to `RetryCount`, an exception response is not. A device that persists a
+setting stalls while it programs flash and drops the first frame after the
+write — seen on every configuration write to an ESMOD esmodR0001 on
+2026-12-01 — so a single attempt reported nearly all of them as unconfirmed.
+`InterFrameDelay` is observed before each read-back attempt and between a
+read-modify-write's read and its write; the device needs that silence after
+its own response before it accepts the next frame.
 
 `ChannelWorker.WriteCompleted` reports every outcome, raised outside all locks
 and swallowing subscriber exceptions, under the same contract as `StateChanged`.
@@ -219,6 +244,29 @@ check was ordinal while the save-time validator it feeds was
 `Voltage_L1` reported a clean "0 duplicates" and then had Save refuse it —
 success reported, next step guaranteed to fail. Match this convention in any
 new code that compares one of these three kinds of name.
+
+## Burst
+
+The Burst tab reads one tag as fast as the bus allows, or at a chosen period,
+for live inspection. While the tab is on screen, `ChannelWorker.SetBurst`
+replaces that channel's normal polling with repeated single reads of the tag;
+leaving the tab calls `EngineHost.StopBurst` and polling resumes. Writes still
+drain first. Rules that look like details and are not:
+
+- **One burst at a time, engine-wide.** `StartBurst` stops any other first, so
+  "which bus is not polling" always has one answer.
+- **Burst samples never reach `TagCache`, the historian or the trend.** They go
+  to a `BurstBuffer` ring only; hundreds of samples a second do not belong in
+  the archive.
+- **A burst read is never retried.** A failed read is counted in the buffer and
+  in `ChannelStats`, and the next read goes out. Retrying would hide exactly the
+  faults someone watching live data is looking for.
+- The channel's other tags stop updating during a burst and go stale if it runs
+  long. That is the honest cost of the bus time; the tab says so.
+
+At 19200 baud a one-register read is about 15 ms end to end (8.6 ms on the
+wire, two 3.5-character gaps, adapter latency), so Max is about 66 reads a
+second on the esmodR0001 bench. A higher baud rate is the only way past it.
 
 ## Persistence
 

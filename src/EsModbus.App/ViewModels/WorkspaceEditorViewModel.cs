@@ -71,6 +71,15 @@ public sealed partial class WorkspaceEditorViewModel : ObservableObject
 
     public ObservableCollection<DeviceInstance> Devices { get; } = [];
 
+    private readonly HashSet<string> savedNames = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Every workspace this editor saved while it was open. The main window reads it
+    /// after the editor closes, to reload the running workspace when it was one of
+    /// them - a save is otherwise invisible to the engine until a manual reopen.
+    /// </summary>
+    public IReadOnlyCollection<string> SavedNames => savedNames;
+
     public ObservableCollection<string> ProfileIds { get; } = [];
 
     public ObservableCollection<string> AvailablePorts { get; } = [];
@@ -246,6 +255,7 @@ public sealed partial class WorkspaceEditorViewModel : ObservableObject
 
         store.Save(Current);
         loadedName = Current.Name;
+        savedNames.Add(Current.Name);
 
         // OrdinalIgnoreCase, not Contains' default ordinal comparer: a workspace
         // named 'Demo' and one already listed as 'demo' are the SAME file on

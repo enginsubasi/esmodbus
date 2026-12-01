@@ -11,7 +11,8 @@ public sealed class ConfirmWriteViewModel(
     string unit,
     string oldValue,
     string newValue,
-    string rawValue)
+    string rawValue,
+    string note = "")
 {
     public string DeviceName { get; } = deviceName;
 
@@ -34,4 +35,11 @@ public sealed class ConfirmWriteViewModel(
             : $"{OldValue} {Unit}  →  {NewValue} {Unit}";
 
     public string RawLine => $"Register value sent: {RawValue}";
+
+    /// <summary>
+    /// What else the write will do, beyond changing one value - for a slave
+    /// address, that the device moves and the workspace follows it. Empty for an
+    /// ordinary write.
+    /// </summary>
+    public string Note { get; } = note;
 }

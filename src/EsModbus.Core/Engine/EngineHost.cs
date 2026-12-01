@@ -84,6 +84,10 @@ public sealed class EngineHost : IDisposable
     private readonly Dictionary<string, ChannelWorker> workersByDevice =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>The devices sharing each device's bus, for the slave address collision check.</summary>
+    private readonly Dictionary<string, IReadOnlyList<DeviceInstance>> channelDevicesByDevice =
+        new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Resolved once and shared with every worker, so all audit rows agree.</summary>
     private readonly string user = Environment.UserName;
     private readonly object gate = new();
@@ -131,11 +135,41 @@ public sealed class EngineHost : IDisposable
             foreach (DeviceInstance device in config.Devices)
             {
                 workersByDevice[device.Id] = worker;
+                channelDevicesByDevice[device.Id] = config.Devices;
             }
         }
     }
 
     public TagCache Cache { get; }
+
+    /// <summary>
+    /// Starts a burst on the channel that owns the device, ending any burst already
+    /// running anywhere: one burst at a time keeps "which bus is not polling" a
+    /// single, obvious answer. Returns the buffer the samples arrive in, or null
+    /// when no enabled channel has that device.
+    /// </summary>
+    public BurstBuffer? StartBurst(string deviceInstanceId, TagDefinition tag, TimeSpan interval)
+    {
+        StopBurst();
+
+        if (!workersByDevice.TryGetValue(deviceInstanceId, out ChannelWorker? worker))
+        {
+            return null;
+        }
+
+        var buffer = new BurstBuffer();
+        worker.SetBurst(new BurstRequest(deviceInstanceId, tag, interval), buffer);
+        return buffer;
+    }
+
+    /// <summary>Returns every channel to normal polling.</summary>
+    public void StopBurst()
+    {
+        foreach (ChannelHandle handle in channels)
+        {
+            handle.Worker.SetBurst(null, null);
+        }
+    }
 
     public TrendBuffer Trend { get; }
 
@@ -160,6 +194,12 @@ public sealed class EngineHost : IDisposable
     public WriteCheck CheckWrite(string deviceInstanceId, TagDefinition tag, double value)
     {
         WriteCheck check = WritePolicy.Check(tag, value);
+
+        if (check.Allowed && channelDevicesByDevice.TryGetValue(
+                deviceInstanceId, out IReadOnlyList<DeviceInstance>? channelDevices))
+        {
+            check = SlaveAddressPolicy.Check(channelDevices, deviceInstanceId, tag, value);
+        }
 
         if (!check.Allowed)
         {
