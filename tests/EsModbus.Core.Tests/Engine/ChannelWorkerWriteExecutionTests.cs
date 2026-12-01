@@ -6,6 +6,7 @@ using EsModbus.Core.Protocol;
 using EsModbus.Core.Tests.Time;
 using EsModbus.Core.Tests.Transport;
 using EsModbus.Core.Transport;
+using EsModbus.Core.Validation;
 using EsModbus.Core.Values;
 using EsModbus.Core.Workspaces;
 
@@ -38,22 +39,40 @@ public class ChannelWorkerWriteExecutionTests
         PollGroup = "default",
     };
 
-    private static ChannelConfig Config(int retryCount = 1) => new()
+    private static ChannelConfig Config(int retryCount = 1, byte? neighbourSlaveId = null)
     {
-        Id = "bus-1",
-        Serial = new SerialSettings { PortName = "COM9" },
-        RetryCount = retryCount,
-        Devices =
-        [
-            new DeviceInstance
+        var config = new ChannelConfig
+        {
+            Id = "bus-1",
+            Serial = new SerialSettings { PortName = "COM9" },
+            RetryCount = retryCount,
+            Devices =
+            [
+                new DeviceInstance
+                {
+                    Id = "meter-1",
+                    DisplayName = "Meter 1",
+                    ProfileId = "p",
+                    SlaveId = 1,
+                },
+            ],
+        };
+
+        if (neighbourSlaveId is byte neighbour)
+        {
+            // Disabled, so the settle poll only ever talks to meter-1.
+            config.Devices.Add(new DeviceInstance
             {
-                Id = "meter-1",
-                DisplayName = "Meter 1",
+                Id = "meter-2",
+                DisplayName = "Meter 2",
                 ProfileId = "p",
-                SlaveId = 1,
-            },
-        ],
-    };
+                SlaveId = neighbour,
+                Enabled = false,
+            });
+        }
+
+        return config;
+    }
 
     private sealed class Harness
     {
@@ -77,12 +96,15 @@ public class ChannelWorkerWriteExecutionTests
         /// <summary>One attempt by default, matching the channel default of 1.</summary>
         public int RetryCount { get; init; } = 1;
 
+        /// <summary>A second device on the same channel, at this address, when set.</summary>
+        public byte? NeighbourSlaveId { get; init; }
+
         public FakeSerialTransport Transport => Transports[0];
 
         public AuditEntry LastEntry => Audit.Entries[^1];
 
         public ChannelWorker Create() => new(
-            Config(RetryCount),
+            Config(RetryCount, NeighbourSlaveId),
             new Dictionary<string, DeviceProfile>
             {
                 ["p"] = new()
@@ -545,5 +567,43 @@ public class ChannelWorkerWriteExecutionTests
         Assert.Equal(WriteOutcome.Written, harness.LastEntry.Result);
         Assert.Contains(1, harness.SleepsAtFrame);
         Assert.Contains(2, harness.SleepsAtFrame);
+    }
+
+    private static TagDefinition AddressTag()
+    {
+        TagDefinition tag = WritableTag();
+        tag.Role = TagRole.SlaveAddress;
+        return tag;
+    }
+
+    [Fact]
+    public void ASlaveAddressWriteSkipsTheReadBack()
+    {
+        var harness = new Harness { Tag = AddressTag() };
+        using ChannelWorker worker = harness.Settled(initialValue: 1);
+        harness.Transport.EnqueueResponse(WriteEcho(4));
+
+        worker.EnqueueWrite(Request(harness.Tag, 4));
+        worker.RunOnce();
+
+        Assert.Single(harness.Transport.Written);
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Written, entry.Result);
+        Assert.Equal(SlaveAddressPolicy.MovedReason, entry.Reason);
+        Assert.Equal("", entry.ReadBackValue);
+    }
+
+    [Fact]
+    public void TheWorkerRefusesACollidingSlaveAddress()
+    {
+        var harness = new Harness { Tag = AddressTag(), NeighbourSlaveId = 4 };
+        using ChannelWorker worker = harness.Settled(initialValue: 1);
+
+        worker.EnqueueWrite(Request(harness.Tag, 4));
+        worker.RunOnce();
+
+        Assert.Empty(harness.Transport.Written);
+        Assert.Equal(WriteOutcome.Rejected, harness.LastEntry.Result);
+        Assert.Contains("meter-2", harness.LastEntry.Reason);
     }
 }

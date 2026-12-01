@@ -480,6 +480,12 @@ public sealed class ChannelWorker : IDisposable
             // allowed on the wire.
             WriteCheck check = WritePolicy.Check(request.Tag, request.Value);
 
+            if (check.Allowed)
+            {
+                check = SlaveAddressPolicy.Check(
+                    config.Devices, request.DeviceInstanceId, request.Tag, request.Value);
+            }
+
             if (!check.Allowed)
             {
                 result = WriteOutcome.Rejected;
@@ -541,7 +547,14 @@ public sealed class ChannelWorker : IDisposable
             result = WriteOutcome.Written;
             reason = string.Empty;
 
-            if (request.Tag.Access == TagAccess.WriteOnly)
+            if (request.Tag.Role == TagRole.SlaveAddress)
+            {
+                // The device answered from its old address and is about to leave
+                // it, so a read-back sent there can only fail. The next poll at the
+                // new address is the confirmation; the cache keeps the last read.
+                reason = SlaveAddressPolicy.MovedReason;
+            }
+            else if (request.Tag.Access == TagAccess.WriteOnly)
             {
                 // A WriteOnly tag cannot be verified by definition, and pretending
                 // otherwise would be worse than saying so.

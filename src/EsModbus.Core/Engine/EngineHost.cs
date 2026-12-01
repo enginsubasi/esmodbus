@@ -84,6 +84,10 @@ public sealed class EngineHost : IDisposable
     private readonly Dictionary<string, ChannelWorker> workersByDevice =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>The devices sharing each device's bus, for the slave address collision check.</summary>
+    private readonly Dictionary<string, IReadOnlyList<DeviceInstance>> channelDevicesByDevice =
+        new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Resolved once and shared with every worker, so all audit rows agree.</summary>
     private readonly string user = Environment.UserName;
     private readonly object gate = new();
@@ -131,6 +135,7 @@ public sealed class EngineHost : IDisposable
             foreach (DeviceInstance device in config.Devices)
             {
                 workersByDevice[device.Id] = worker;
+                channelDevicesByDevice[device.Id] = config.Devices;
             }
         }
     }
@@ -160,6 +165,12 @@ public sealed class EngineHost : IDisposable
     public WriteCheck CheckWrite(string deviceInstanceId, TagDefinition tag, double value)
     {
         WriteCheck check = WritePolicy.Check(tag, value);
+
+        if (check.Allowed && channelDevicesByDevice.TryGetValue(
+                deviceInstanceId, out IReadOnlyList<DeviceInstance>? channelDevices))
+        {
+            check = SlaveAddressPolicy.Check(channelDevices, deviceInstanceId, tag, value);
+        }
 
         if (!check.Allowed)
         {
