@@ -245,4 +245,32 @@ public sealed class ProfileStoreTests : IDisposable
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Fact]
+    public void ATagWithoutRoleLoadsAsNone()
+    {
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "plain.json"), """
+            { "SchemaVersion": 1, "Id": "plain", "Name": "Plain",
+              "PollGroups": [{ "Name": "default", "IntervalMs": 1000 }],
+              "Tags": [{ "Name": "t", "Address": 0, "PollGroup": "default" }] }
+            """);
+
+        DeviceProfile loaded = new ProfileStore(directory).Load("plain");
+
+        Assert.Equal(TagRole.None, Assert.Single(loaded.Tags).Role);
+    }
+
+    [Fact]
+    public void RoleRoundTripsAsAString()
+    {
+        var store = new ProfileStore(directory);
+        DeviceProfile profile = SampleProfile();
+        profile.Tags[0].Role = TagRole.SlaveAddress;
+        store.Save(profile);
+
+        string json = File.ReadAllText(Path.Combine(directory, "acme-meter.json"));
+        Assert.Contains("\"Role\": \"SlaveAddress\"", json);
+        Assert.Equal(TagRole.SlaveAddress, Assert.Single(store.Load("acme-meter").Tags).Role);
+    }
 }

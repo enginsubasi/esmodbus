@@ -4,6 +4,24 @@ using EsModbus.Core.Values;
 
 namespace EsModbus.Core.Profiles;
 
+/// <summary>
+/// What a tag means to the application itself, beyond being a value to show.
+/// Product knowledge stays data: the profile says which tag plays the role, and
+/// the application reacts the same way for every product.
+/// </summary>
+public enum TagRole
+{
+    /// <summary>An ordinary tag. What every profile written before roles existed means.</summary>
+    None,
+
+    /// <summary>
+    /// The register holding the device's own slave address. A write to it moves the
+    /// device: the read-back is skipped, because the device has left the address it
+    /// would be sent to, and the workspace follows it to the new address.
+    /// </summary>
+    SlaveAddress,
+}
+
 /// <summary>A named set of tags polled together at one interval.</summary>
 public sealed class PollGroupDefinition
 {
@@ -52,6 +70,9 @@ public sealed class TagDefinition
     public Dictionary<int, string>? EnumMap { get; set; }
 
     public string PollGroup { get; set; } = "default";
+
+    /// <summary>Optional; omitted from a profile file means <see cref="TagRole.None"/>.</summary>
+    public TagRole Role { get; set; } = TagRole.None;
 }
 
 /// <summary>One register block the Device Finder reads to identify a device.</summary>

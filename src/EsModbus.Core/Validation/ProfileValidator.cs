@@ -1,5 +1,6 @@
 using System.IO;
 using EsModbus.Core.Profiles;
+using EsModbus.Core.Protocol;
 using EsModbus.Core.Values;
 
 namespace EsModbus.Core.Validation;
@@ -57,8 +58,34 @@ public static class ProfileValidator
         HashSet<string> groups = new(
             profile.PollGroups.Select(group => group.Name), StringComparer.OrdinalIgnoreCase);
 
+        // One device has one address. Two tags claiming it would leave the
+        // application unable to tell which write moves the device.
+        List<TagDefinition> addressTags =
+            [.. profile.Tags.Where(tag => tag.Role == TagRole.SlaveAddress)];
+
+        if (addressTags.Count > 1)
+        {
+            return "Only one tag can have the SlaveAddress role; " +
+                $"'{addressTags[0].Name}' and '{addressTags[1].Name}' both do.";
+        }
+
         foreach (TagDefinition tag in profile.Tags)
         {
+            if (tag.Role == TagRole.SlaveAddress)
+            {
+                if (tag.Access == TagAccess.ReadOnly)
+                {
+                    return $"Tag '{tag.Name}' has the SlaveAddress role and must be writable.";
+                }
+
+                if (tag.FunctionCode != FunctionCode.ReadHoldingRegisters
+                    || tag.DataType != ModbusDataType.UInt16
+                    || tag.BitIndex is not null)
+                {
+                    return $"Tag '{tag.Name}' has the SlaveAddress role and must be a UInt16 holding register.";
+                }
+            }
+
             if (!groups.Contains(tag.PollGroup))
             {
                 return $"Tag '{tag.Name}' names poll group '{tag.PollGroup}', which does not exist.";
