@@ -6,6 +6,7 @@
         Title="esmodbus" Height="720" Width="1180">
     <Window.Resources>
         <converters:QualityBrushConverter x:Key="QualityBrush" />
+        <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
     </Window.Resources>
     <DockPanel>
         <ToolBar DockPanel.Dock="Top">
@@ -36,7 +37,8 @@
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
-            <TreeView Grid.Column="0" ItemsSource="{Binding Channels}">
+            <TreeView Grid.Column="0" ItemsSource="{Binding Channels}"
+                      SelectedItemChanged="OnTreeSelectionChanged">
                 <TreeView.ItemTemplate>
                     <HierarchicalDataTemplate ItemsSource="{Binding Devices}">
                         <StackPanel Orientation="Horizontal">
@@ -60,7 +62,13 @@
 
             <TabControl Grid.Column="2">
                 <TabItem Header="Live Values">
-                    <DataGrid ItemsSource="{Binding Tags}"
+                    <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="4">
+                        <TextBlock Text="Search" VerticalAlignment="Center" Margin="0,0,6,0" />
+                        <TextBox Width="220" HorizontalAlignment="Left"
+                                 Text="{Binding TagSearch, UpdateSourceTrigger=PropertyChanged}" />
+                    </DockPanel>
+                    <DataGrid ItemsSource="{Binding TagsView}"
                               AutoGenerateColumns="False"
                               IsReadOnly="False"
                               CanUserAddRows="False"
@@ -79,9 +87,39 @@
                             <DataGridTemplateColumn Header="Value" Width="120">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
-                                        <TextBlock Text="{Binding DisplayValue}"
-                                                   HorizontalAlignment="Right"
-                                                   Foreground="{Binding Quality, Converter={StaticResource QualityBrush}}" />
+                                        <Grid>
+                                            <TextBlock Text="{Binding DisplayValue}"
+                                                       HorizontalAlignment="Right"
+                                                       Visibility="{Binding IsPlain, Converter={StaticResource BoolToVisibility}}"
+                                                       Foreground="{Binding Quality, Converter={StaticResource QualityBrush}}" />
+                                            <TextBlock Text="{Binding IndicatorText}"
+                                                       HorizontalAlignment="Right"
+                                                       Visibility="{Binding IsIndicator, Converter={StaticResource BoolToVisibility}}"
+                                                       Foreground="{Binding Quality, Converter={StaticResource QualityBrush}}" />
+                                            <!-- A plain Button, not a ToggleButton: a ToggleButton flips its own
+                                                 state on click, and the button must only ever show what the
+                                                 device reported. -->
+                                            <Button Content="{Binding ToggleText}"
+                                                    Width="56" HorizontalAlignment="Right" Padding="0,1"
+                                                    Visibility="{Binding IsToggle, Converter={StaticResource BoolToVisibility}}"
+                                                    IsEnabled="{Binding CanToggle}"
+                                                    Command="{Binding DataContext.ToggleCommand,
+                                                              RelativeSource={RelativeSource AncestorType=DataGrid}}"
+                                                    CommandParameter="{Binding}">
+                                                <Button.Style>
+                                                    <Style TargetType="Button">
+                                                        <Setter Property="Background" Value="#E6E6E6" />
+                                                        <Setter Property="FontWeight" Value="Normal" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsOn}" Value="True">
+                                                                <Setter Property="Background" Value="#6CC24A" />
+                                                                <Setter Property="FontWeight" Value="Bold" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Button.Style>
+                                            </Button>
+                                        </Grid>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                                 <DataGridTemplateColumn.CellEditingTemplate>
@@ -102,6 +140,7 @@
                                                 Width="110" IsReadOnly="True" />
                         </DataGrid.Columns>
                     </DataGrid>
+                    </DockPanel>
                 </TabItem>
 
                 <TabItem x:Name="TrendTab" Header="Trend">

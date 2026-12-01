@@ -107,6 +107,22 @@ every serious Phase 1 defect was a check present on one side of a component
 boundary and absent on the other. Two callers sharing one implementation cannot
 drift; two implementations will. Do not add a second rule set.
 
+Every write from the grid goes through a confirmation dialog showing old value,
+new value and the raw register value — with one exception. A writable `Bool`
+tag is a button in the Value cell and writes on one click, without the dialog:
+decided 2026-12-01 for bench use, because switching an output is harmless and
+undone by the next click. The button writes the opposite of the device's last
+reported value and shows only what the device reports, never its own click
+state. It is disabled while the value is unknown and refuses to queue on a
+channel that is not connected. Do not extend the exemption to numeric tags: a
+mistyped setting is persisted by many devices and can drop one off the bus.
+
+A tag with `Role: SlaveAddress` moves its device. `SlaveAddressPolicy` (both
+sides of the write path) refuses an address outside 1..247 or one already used
+on the channel; the worker skips the read-back, which would go to the address
+the device just left; the App moves the device in the workspace, saves, reloads
+and reports whether it answers at the new address within five seconds.
+
 `RunOnce` drains a write queue before `PollScheduler.TakeDue()`, capped at
 `MaxWritesPerTick` (4), so an operator holding a key down cannot stop the bus
 reading anything. Writes are still one-at-a-time on the worker's own thread.

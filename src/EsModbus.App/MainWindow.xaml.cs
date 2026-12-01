@@ -24,6 +24,18 @@ public partial class MainWindow : Window
         };
     }
 
+    /// <summary>
+    /// TreeView.SelectedItem is read-only and cannot be bound, so the selection is
+    /// handed to the view model here; it narrows the Live Values grid.
+    /// </summary>
+    private void OnTreeSelectionChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
+    {
+        if (DataContext is MainViewModel viewModel)
+        {
+            viewModel.SelectedNode = e.NewValue;
+        }
+    }
+
     private void OnTrendTagChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         (DataContext as ViewModels.MainViewModel)?.Trend?.RenderInto(TrendPlot);
@@ -37,7 +49,8 @@ public partial class MainWindow : Window
     private void OnValueBeginningEdit(
         object sender, System.Windows.Controls.DataGridBeginningEditEventArgs e)
     {
-        if (e.Row.Item is ObservableTag tag && !tag.IsWritable)
+        // A Bool tag is switched with its button, never typed into.
+        if (e.Row.Item is ObservableTag tag && (!tag.IsWritable || tag.IsBool))
         {
             e.Cancel = true;
             return;

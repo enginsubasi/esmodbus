@@ -12,9 +12,14 @@ public sealed partial class ObservableTag(
     TagDefinition definition) : ObservableObject
 {
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsOn))]
+    [NotifyPropertyChangedFor(nameof(CanToggle))]
+    [NotifyPropertyChangedFor(nameof(ToggleText))]
+    [NotifyPropertyChangedFor(nameof(IndicatorText))]
     private string displayValue = "—";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggle))]
     private TagQuality quality = TagQuality.Bad;
 
     [ObservableProperty]
@@ -46,6 +51,33 @@ public sealed partial class ObservableTag(
     public bool IsWritable =>
         Definition.Access != TagAccess.ReadOnly
         && Definition.DataType != ModbusDataType.String;
+
+    public bool IsBool => Definition.DataType == ModbusDataType.Bool;
+
+    /// <summary>
+    /// A writable Bool tag gets a one-click button instead of a text cell. It
+    /// writes without the confirmation dialog: decided 2026-12-01 for bench use,
+    /// because switching an output is harmless and undone by the next click.
+    /// </summary>
+    public bool IsToggle => IsBool && IsWritable;
+
+    /// <summary>A read-only Bool tag - a discrete input or status bit - shown as a dot.</summary>
+    public bool IsIndicator => IsBool && !IsWritable;
+
+    public bool IsPlain => !IsBool;
+
+    /// <summary>
+    /// The device's last reported state, never the state of the button: a device
+    /// that refuses or clamps the write leaves the button where the device is.
+    /// </summary>
+    public bool IsOn => DisplayValue == "1";
+
+    /// <summary>"The opposite of unknown" has no meaning, so an unread tag cannot be toggled.</summary>
+    public bool CanToggle => IsToggle && Quality != TagQuality.Bad && DisplayValue != "—";
+
+    public string ToggleText => DisplayValue == "—" ? "—" : IsOn ? "ON" : "OFF";
+
+    public string IndicatorText => DisplayValue == "—" ? "—" : IsOn ? "●  1" : "○  0";
 
     public void Refresh(TagSample sample)
     {

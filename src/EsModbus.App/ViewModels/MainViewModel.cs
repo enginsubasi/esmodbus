@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Windows;
+using System.Windows.Data;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -111,6 +113,9 @@ public sealed partial class MainViewModel : ObservableObject
             }
         };
 
+        TagsView = CollectionViewSource.GetDefaultView(Tags);
+        TagsView.Filter = item => item is ObservableTag row && MatchesFilter(row);
+
         Log.Written += (_, entry) =>
             uiDispatcher.BeginInvoke(() =>
             {
@@ -137,6 +142,41 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<ChannelNode> Channels { get; } = [];
 
     public ObservableCollection<ObservableTag> Tags { get; } = [];
+
+    /// <summary>
+    /// What the Live Values grid binds to: <see cref="Tags"/> narrowed by the tree
+    /// selection and the search box. A view, so rows are never rebuilt to filter
+    /// and polling updates keep flowing into hidden rows.
+    /// </summary>
+    public ICollectionView TagsView { get; }
+
+    /// <summary>A <see cref="ChannelNode"/>, a <see cref="DeviceNode"/>, or null for everything.</summary>
+    [ObservableProperty]
+    private object? selectedNode;
+
+    [ObservableProperty]
+    private string tagSearch = string.Empty;
+
+    partial void OnSelectedNodeChanged(object? value) => TagsView.Refresh();
+
+    partial void OnTagSearchChanged(string value) => TagsView.Refresh();
+
+    private bool MatchesFilter(ObservableTag row)
+    {
+        bool deviceMatches = SelectedNode switch
+        {
+            DeviceNode device => string.Equals(
+                device.Id, row.Key.DeviceInstanceId, StringComparison.OrdinalIgnoreCase),
+            ChannelNode channel => channel.Devices.Any(device => string.Equals(
+                device.Id, row.Key.DeviceInstanceId, StringComparison.OrdinalIgnoreCase)),
+            _ => true,
+        };
+
+        string search = TagSearch?.Trim() ?? string.Empty;
+
+        return deviceMatches
+            && (search.Length == 0 || row.TagName.Contains(search, StringComparison.OrdinalIgnoreCase));
+    }
 
     public LogSink Log { get; } = new(2000, new SystemClock());
 
@@ -265,19 +305,60 @@ public sealed partial class MainViewModel : ObservableObject
     public void OpenProfileEditor() =>
         new Views.ProfileEditorWindow { Owner = System.Windows.Application.Current.MainWindow }.ShowDialog();
 
+    /// <summary>
+    /// Stop, reopen from disk, and start again if it was running. Shared by the
+    /// workspace editor and the slave address move, so a saved change always takes
+    /// effect the same way.
+    /// </summary>
+    public void ReloadCurrentWorkspace()
+    {
+        string? name = services.CurrentWorkspace?.Name;
+
+        if (name is null)
+        {
+            return;
+        }
+
+        bool wasRunning = IsRunning;
+        SelectedNode = null;
+        SelectedWorkspaceName = name;
+        OpenWorkspace();
+
+        if (services.CurrentWorkspace is null)
+        {
+            // OpenWorkspace has already put its reason in the status bar.
+            return;
+        }
+
+        if (wasRunning)
+        {
+            Start();
+        }
+
+        StatusMessage = $"Reloaded '{name}'.";
+    }
+
     [RelayCommand]
     public void OpenWorkspaceEditor()
     {
-        new Views.WorkspaceEditorWindow
+        var window = new Views.WorkspaceEditorWindow
         {
             Owner = System.Windows.Application.Current.MainWindow,
-        }.ShowDialog();
+        };
+
+        window.ShowDialog();
 
         WorkspaceNames.Clear();
 
         foreach (string name in services.Workspaces.ListNames())
         {
             WorkspaceNames.Add(name);
+        }
+
+        if (services.CurrentWorkspace is Workspace running
+            && window.ViewModel.SavedNames.Contains(running.Name))
+        {
+            ReloadCurrentWorkspace();
         }
     }
 
@@ -414,13 +495,25 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        string note = string.Empty;
+
+        if (row.Definition.Role == TagRole.SlaveAddress
+            && FindDevice(row.Key.DeviceInstanceId) is DeviceInstance moving
+            && moving.SlaveId != value)
+        {
+            note = $"{row.DeviceName} will move from address {moving.SlaveId} to " +
+                $"{value.ToString("0", CultureInfo.InvariantCulture)}. " +
+                "The workspace will be updated to follow it.";
+        }
+
         var confirm = new ConfirmWriteViewModel(
             row.DeviceName,
             row.TagName,
             row.Unit,
             row.DisplayValue,
             value.ToString("0.###", CultureInfo.CurrentCulture),
-            raw);
+            raw,
+            note);
 
         // Shown on EVERY write. There is no "do not ask again": a write to a live
         // device always costs one deliberate second action.
@@ -467,7 +560,118 @@ public sealed partial class MainViewModel : ObservableObject
             e.DeviceInstanceId,
             detail);
 
-        uiDispatcher.BeginInvoke(() => StatusMessage = detail);
+        uiDispatcher.BeginInvoke(() =>
+        {
+            StatusMessage = detail;
+            FollowAddressWrite(e);
+        });
+    }
+
+    /// <summary>The device a slave address write moved, until it answers or the wait runs out.</summary>
+    private (string DeviceId, string DisplayName, byte Address)? pendingMove;
+
+    private DispatcherTimer? moveTimer;
+
+    /// <summary>How long a moved device has to answer at its new address before the operator is told it did not.</summary>
+    private static readonly TimeSpan MoveAnswerWait = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// UI thread. An acknowledged slave address write moves the device in the
+    /// workspace, saves it and reloads, then waits for the device to answer at the
+    /// new address. A failed one changes nothing, because a lost acknowledgement
+    /// looks the same as a write that never arrived.
+    /// </summary>
+    private void FollowAddressWrite(WriteCompletedEventArgs e)
+    {
+        bool isAddressTag =
+            rows.TryGetValue(new TagKey(e.DeviceInstanceId, e.TagName), out ObservableTag? row)
+            && row.Definition.Role == TagRole.SlaveAddress;
+
+        if (!isAddressTag || services.CurrentWorkspace is not Workspace workspace)
+        {
+            return;
+        }
+
+        if (e.Outcome == WriteOutcome.Failed)
+        {
+            StatusMessage =
+                $"{e.TagName} write failed; the device may or may not have moved - use Find Devices.";
+            return;
+        }
+
+        if (e.Outcome != WriteOutcome.Written
+            || e.Reason != SlaveAddressPolicy.MovedReason
+            || !byte.TryParse(e.SentValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte target)
+            || !WorkspaceMoves.MoveDevice(workspace, e.DeviceInstanceId, target))
+        {
+            return;
+        }
+
+        services.Workspaces.Save(workspace);
+        ReloadCurrentWorkspace();
+
+        pendingMove = (e.DeviceInstanceId, row!.DeviceName, target);
+        StatusMessage = $"{row.DeviceName} moved to address {target}; waiting for it to answer…";
+
+        moveTimer?.Stop();
+        moveTimer = new DispatcherTimer { Interval = MoveAnswerWait };
+        moveTimer.Tick += (_, _) =>
+        {
+            moveTimer?.Stop();
+
+            if (pendingMove is { } move)
+            {
+                pendingMove = null;
+                StatusMessage =
+                    $"{move.DisplayName} does not answer at address {move.Address} - use Find Devices.";
+            }
+        };
+        moveTimer.Start();
+    }
+
+    private DeviceInstance? FindDevice(string deviceInstanceId) =>
+        services.CurrentWorkspace?.Channels
+            .SelectMany(channel => channel.Devices)
+            .FirstOrDefault(device => string.Equals(
+                device.Id, deviceInstanceId, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// One click on a Bool tag's button. Writes the opposite of what the device
+    /// last reported, with no confirmation dialog (decided 2026-12-01: switching an
+    /// output is harmless and undone by the next click). Every other write still
+    /// goes through <see cref="CommitWrite"/> and its dialog.
+    /// </summary>
+    [RelayCommand]
+    private void Toggle(ObservableTag? row)
+    {
+        if (row is null || !row.CanToggle || services.Engine is null)
+        {
+            return;
+        }
+
+        ChannelNode? channel = Channels.FirstOrDefault(node => node.Devices.Any(device =>
+            string.Equals(device.Id, row.Key.DeviceInstanceId, StringComparison.OrdinalIgnoreCase)));
+
+        if (channel is null || channel.State != ChannelState.Connected)
+        {
+            // Never queued: a write held for a channel that is not running would
+            // land whenever it next connects, long after the click.
+            StatusMessage = $"{row.TagName} not written: the channel is not connected.";
+            return;
+        }
+
+        double target = row.IsOn ? 0 : 1;
+
+        WriteCheck queued = services.Engine.Write(row.Key.DeviceInstanceId, row.Definition, target);
+
+        StatusMessage = queued.Allowed
+            ? $"Write queued: {row.TagName} = {target.ToString("0", CultureInfo.InvariantCulture)}."
+            : queued.Reason ?? "Write refused.";
+
+        if (!queued.Allowed)
+        {
+            Log.Write(LogLevel.Warning, row.DeviceName, $"Write refused: {queued.Reason}");
+        }
     }
 
     private static bool? ShowConfirmWriteWindow(ConfirmWriteViewModel viewModel) =>
@@ -485,6 +689,15 @@ public sealed partial class MainViewModel : ObservableObject
                 && services.Engine!.Cache.TryGet(key, out TagSample sample))
             {
                 row.Refresh(sample);
+
+                if (pendingMove is { } move
+                    && sample.Quality == TagQuality.Good
+                    && string.Equals(key.DeviceInstanceId, move.DeviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    pendingMove = null;
+                    moveTimer?.Stop();
+                    StatusMessage = $"{move.DisplayName} now answers at address {move.Address}.";
+                }
             }
         }
     }
