@@ -133,6 +133,15 @@ register value. Each fault increments its own counter; do not collapse them into
 one, because Channel Health is what a technician reads to tell a cabling fault
 from a device refusing a request.
 
+The read-back follows the same rule: a timeout, CRC or framing error is retried
+up to `RetryCount`, an exception response is not. A device that persists a
+setting stalls while it programs flash and drops the first frame after the
+write — seen on every configuration write to an ESMOD esmodR0001 on
+2026-12-01 — so a single attempt reported nearly all of them as unconfirmed.
+`InterFrameDelay` is observed before each read-back attempt and between a
+read-modify-write's read and its write; the device needs that silence after
+its own response before it accepts the next frame.
+
 `ChannelWorker.WriteCompleted` reports every outcome, raised outside all locks
 and swallowing subscriber exceptions, under the same contract as `StateChanged`.
 `EngineHost` re-exposes it and `MainViewModel` puts it in the status bar and the

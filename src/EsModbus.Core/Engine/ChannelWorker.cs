@@ -550,16 +550,13 @@ public sealed class ChannelWorker : IDisposable
             }
             else
             {
-                try
-                {
-                    readBackValue = ReadBack(active, device, request.Tag, key);
-                }
-                catch (ModbusProtocolException exception)
+                readBackValue = ReadBackWithRetry(active, device, request.Tag, key, out reason);
+
+                if (readBackValue.Length == 0)
                 {
                     // The write went out; what the device now holds is unknown. That
                     // is not a failed write, and recording it as one would mislead
                     // whoever reads the log later.
-                    reason = exception.Message;
                     MarkUncertain(key, request.Value);
                 }
             }
@@ -650,6 +647,10 @@ public sealed class ChannelWorker : IDisposable
                 current[0], request.Tag.BitIndex!.Value, request.Value != 0);
 
             sentValue = modified.ToString(CultureInfo.InvariantCulture);
+
+            // Two transactions back to back: the device needs the inter-frame
+            // silence after its own response before it will accept the next frame.
+            sleep(interFrameDelay);
             active.WriteSingleRegister(device.SlaveId, request.Tag.Address, modified);
 
             return;
@@ -670,6 +671,62 @@ public sealed class ChannelWorker : IDisposable
                 active.WriteMultipleRegisters(device.SlaveId, encoded.Address, encoded.Registers);
                 break;
         }
+    }
+
+    /// <summary>
+    /// The read-back under the same fault policy as the write: timeout, CRC and
+    /// framing faults are retried up to <see cref="ChannelConfig.RetryCount"/>,
+    /// an exception response is not. A device that persists a setting stalls
+    /// while it programs flash and drops the first frame after the write, so a
+    /// single attempt would report nearly every configuration write as
+    /// unconfirmed. Each attempt is preceded by the inter-frame silence the
+    /// device needs after its own response. Returns the read-back value, or an
+    /// empty string with <paramref name="reason"/> set when every attempt failed.
+    /// </summary>
+    private string ReadBackWithRetry(
+        ModbusRtuClient active,
+        DeviceInstance device,
+        TagDefinition tag,
+        TagKey key,
+        out string reason)
+    {
+        reason = string.Empty;
+
+        for (int attempt = 0; attempt < Math.Max(1, config.RetryCount); attempt++)
+        {
+            sleep(interFrameDelay);
+
+            try
+            {
+                string value = ReadBack(active, device, tag, key);
+                stats.RecordSuccess(device.SlaveId);
+                reason = string.Empty;
+                return value;
+            }
+            catch (ModbusExceptionResponseException exception)
+            {
+                stats.RecordExceptionResponse(device.SlaveId);
+                reason = exception.Message;
+                return string.Empty;
+            }
+            catch (ModbusTimeoutException exception)
+            {
+                stats.RecordTimeout(device.SlaveId);
+                reason = exception.Message;
+            }
+            catch (ModbusCrcException exception)
+            {
+                stats.RecordCrcError(device.SlaveId);
+                reason = exception.Message;
+            }
+            catch (ModbusFramingException exception)
+            {
+                stats.RecordFramingError(device.SlaveId);
+                reason = exception.Message;
+            }
+        }
+
+        return string.Empty;
     }
 
     /// <summary>
