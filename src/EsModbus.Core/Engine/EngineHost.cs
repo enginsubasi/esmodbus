@@ -142,6 +142,35 @@ public sealed class EngineHost : IDisposable
 
     public TagCache Cache { get; }
 
+    /// <summary>
+    /// Starts a burst on the channel that owns the device, ending any burst already
+    /// running anywhere: one burst at a time keeps "which bus is not polling" a
+    /// single, obvious answer. Returns the buffer the samples arrive in, or null
+    /// when no enabled channel has that device.
+    /// </summary>
+    public BurstBuffer? StartBurst(string deviceInstanceId, TagDefinition tag, TimeSpan interval)
+    {
+        StopBurst();
+
+        if (!workersByDevice.TryGetValue(deviceInstanceId, out ChannelWorker? worker))
+        {
+            return null;
+        }
+
+        var buffer = new BurstBuffer();
+        worker.SetBurst(new BurstRequest(deviceInstanceId, tag, interval), buffer);
+        return buffer;
+    }
+
+    /// <summary>Returns every channel to normal polling.</summary>
+    public void StopBurst()
+    {
+        foreach (ChannelHandle handle in channels)
+        {
+            handle.Worker.SetBurst(null, null);
+        }
+    }
+
     public TrendBuffer Trend { get; }
 
     public IReadOnlyList<ChannelHandle> Channels => channels;

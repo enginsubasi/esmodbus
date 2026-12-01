@@ -245,6 +245,29 @@ check was ordinal while the save-time validator it feeds was
 success reported, next step guaranteed to fail. Match this convention in any
 new code that compares one of these three kinds of name.
 
+## Burst
+
+The Burst tab reads one tag as fast as the bus allows, or at a chosen period,
+for live inspection. While the tab is on screen, `ChannelWorker.SetBurst`
+replaces that channel's normal polling with repeated single reads of the tag;
+leaving the tab calls `EngineHost.StopBurst` and polling resumes. Writes still
+drain first. Rules that look like details and are not:
+
+- **One burst at a time, engine-wide.** `StartBurst` stops any other first, so
+  "which bus is not polling" always has one answer.
+- **Burst samples never reach `TagCache`, the historian or the trend.** They go
+  to a `BurstBuffer` ring only; hundreds of samples a second do not belong in
+  the archive.
+- **A burst read is never retried.** A failed read is counted in the buffer and
+  in `ChannelStats`, and the next read goes out. Retrying would hide exactly the
+  faults someone watching live data is looking for.
+- The channel's other tags stop updating during a burst and go stale if it runs
+  long. That is the honest cost of the bus time; the tab says so.
+
+At 19200 baud a one-register read is about 15 ms end to end (8.6 ms on the
+wire, two 3.5-character gaps, adapter latency), so Max is about 66 reads a
+second on the esmodR0001 bench. A higher baud rate is the only way past it.
+
 ## Persistence
 
 JSON under `%AppData%\EsModbus\`. Every file carries an integer `SchemaVersion`,

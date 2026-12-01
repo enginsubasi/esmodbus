@@ -51,6 +51,18 @@ public sealed class ChannelWorker : IDisposable
 
     private readonly object stateGate = new();
 
+    /// <summary>
+    /// Guards <see cref="burst"/> and <see cref="burstBuffer"/>: set from the UI
+    /// thread, read by the worker thread on every tick.
+    /// </summary>
+    private readonly object burstGate = new();
+    private BurstRequest? burst;
+    private BurstBuffer? burstBuffer;
+    private DateTimeOffset nextBurstDue = DateTimeOffset.MinValue;
+
+    /// <summary>Longest single sleep while waiting for the next burst read, so Stop stays responsive.</summary>
+    private static readonly TimeSpan MaxBurstWait = TimeSpan.FromMilliseconds(100);
+
     private ISerialTransport? transport;
     private ModbusRtuClient? client;
     private CancellationTokenSource? cancellation;
@@ -128,6 +140,34 @@ public sealed class ChannelWorker : IDisposable
     public event EventHandler<WriteCompletedEventArgs>? WriteCompleted;
 
     public IReadOnlyList<TagKey> TagKeys => tagKeys;
+
+    /// <summary>
+    /// Replaces normal polling on this channel with repeated reads of one tag, or
+    /// with null returns to normal polling. Writes keep draining first either way.
+    /// Every other tag on the channel stops updating while a burst runs, and goes
+    /// stale if it runs long enough: that is the price of the bus time, and the
+    /// grid says so rather than hiding it.
+    /// </summary>
+    public void SetBurst(BurstRequest? request, BurstBuffer? buffer)
+    {
+        lock (burstGate)
+        {
+            burst = request is not null && buffer is not null ? request : null;
+            burstBuffer = burst is null ? null : buffer;
+            nextBurstDue = DateTimeOffset.MinValue;
+        }
+    }
+
+    public bool IsBursting
+    {
+        get
+        {
+            lock (burstGate)
+            {
+                return burst is not null;
+            }
+        }
+    }
 
     public void Start()
     {
@@ -258,6 +298,20 @@ public sealed class ChannelWorker : IDisposable
             }
         }
 
+        BurstRequest? activeBurst;
+        BurstBuffer? activeBuffer;
+
+        lock (burstGate)
+        {
+            activeBurst = burst;
+            activeBuffer = burstBuffer;
+        }
+
+        if (activeBurst is not null && activeBuffer is not null)
+        {
+            return RunBurst(activeBurst, activeBuffer) || writes.Count > 0;
+        }
+
         IReadOnlyList<string> due = scheduler.TakeDue();
 
         if (due.Count == 0)
@@ -300,6 +354,89 @@ public sealed class ChannelWorker : IDisposable
             }
         }
 
+        return true;
+    }
+
+    /// <summary>
+    /// One burst read, or a short wait when the next one is not due yet. Never
+    /// retried: a burst exists to show what the bus does right now, and a retry
+    /// would hide exactly the faults someone watching it is looking for. A failed
+    /// read is counted in the buffer and in <see cref="ChannelStats"/>.
+    /// </summary>
+    private bool RunBurst(BurstRequest request, BurstBuffer buffer)
+    {
+        DateTimeOffset now = clock.UtcNow;
+
+        if (now < nextBurstDue)
+        {
+            TimeSpan wait = nextBurstDue - now;
+            sleep(wait > MaxBurstWait ? MaxBurstWait : wait);
+            return true;
+        }
+
+        DeviceInstance? device = config.Devices.FirstOrDefault(candidate => string.Equals(
+            candidate.Id, request.DeviceInstanceId, StringComparison.OrdinalIgnoreCase));
+
+        ModbusRtuClient? active = client;
+
+        if (device is null || active is null)
+        {
+            buffer.AddError(device is null
+                ? $"Device '{request.DeviceInstanceId}' is not on this channel."
+                : "Channel has no open client.");
+            sleep(MaxBurstWait);
+            return true;
+        }
+
+        nextBurstDue = now + request.Interval;
+        TagDefinition tag = request.Tag;
+
+        try
+        {
+            TagSample sample;
+
+            if (tag.FunctionCode.IsBitFunction())
+            {
+                bool[] bits = active.ReadBits(device.SlaveId, tag.FunctionCode, tag.Address, 1);
+                sample = TagValueDecoder.DecodeBit(tag, bits, 0, clock.UtcNow);
+            }
+            else
+            {
+                ushort[] registers = active.ReadRegisters(
+                    device.SlaveId, tag.FunctionCode, tag.Address, (ushort)TagLayout.RegisterCount(tag));
+                sample = TagValueDecoder.DecodeRegisters(tag, registers, 0, clock.UtcNow);
+            }
+
+            stats.RecordSuccess(device.SlaveId);
+            buffer.Add(new BurstSample(sample.TimestampUtc, sample.Value));
+        }
+        catch (ModbusExceptionResponseException exception)
+        {
+            stats.RecordExceptionResponse(device.SlaveId);
+            buffer.AddError(exception.Message);
+        }
+        catch (ModbusTimeoutException exception)
+        {
+            stats.RecordTimeout(device.SlaveId);
+            buffer.AddError(exception.Message);
+        }
+        catch (ModbusCrcException exception)
+        {
+            stats.RecordCrcError(device.SlaveId);
+            buffer.AddError(exception.Message);
+        }
+        catch (ModbusFramingException exception)
+        {
+            stats.RecordFramingError(device.SlaveId);
+            buffer.AddError(exception.Message);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            HandlePortLoss(exception);
+            return true;
+        }
+
+        sleep(interFrameDelay);
         return true;
     }
 

@@ -80,6 +80,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         this.services = services;
         this.confirmWrite = confirmWrite ?? ShowConfirmWriteWindow;
+        Burst = new BurstViewModel(() => services.Engine);
 
         foreach (string name in services.Workspaces.ListNames())
         {
@@ -105,6 +106,13 @@ public sealed partial class MainViewModel : ObservableObject
             // full 10 Hz. Skipped entirely with nothing selected, so an idle
             // Trend tab costs nothing.
             DateTimeOffset nowUtc = services.Clock.UtcNow;
+
+            // A burst is the point of looking at live data, so it redraws on every
+            // tick (10 Hz), not throttled like the trend.
+            if (Burst.IsActive)
+            {
+                BurstRefreshRequested?.Invoke(this, EventArgs.Empty);
+            }
 
             if (Trend?.SelectedTag is not null && nowUtc - lastTrendRender >= TrendRenderInterval)
             {
@@ -186,6 +194,11 @@ public sealed partial class MainViewModel : ObservableObject
 
     public ChannelHealthViewModel Health { get; } = new();
 
+    public BurstViewModel Burst { get; }
+
+    /// <summary>Raised by the polling timer while the Burst tab is on screen; MainWindow redraws its plot.</summary>
+    public event EventHandler? BurstRefreshRequested;
+
     [RelayCommand]
     public void OpenWorkspace()
     {
@@ -195,6 +208,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         Stop();
+        Burst.Suspend();
 
         bool opened = services.OpenWorkspace(SelectedWorkspaceName);
 
@@ -241,6 +255,20 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         OnPropertyChanged(nameof(Trend));
+
+        TagKey? burstTag = Burst.SelectedTag;
+        Burst.AvailableTags.Clear();
+        Burst.Definitions.Clear();
+
+        foreach ((TagKey key, ObservableTag row) in rows)
+        {
+            Burst.AvailableTags.Add(key);
+            Burst.Definitions[key] = row.Definition;
+        }
+
+        // Same tag again if it still exists; Apply restarts the burst on the new engine.
+        Burst.SelectedTag = burstTag is TagKey previous && rows.ContainsKey(previous) ? previous : null;
+        Burst.Apply();
 
         services.Engine!.TagsChanged += OnTagsChanged;
         services.Engine.WriteCompleted += OnWriteCompleted;

@@ -60,7 +60,7 @@
 
             <GridSplitter Grid.Column="1" Width="4" HorizontalAlignment="Stretch" />
 
-            <TabControl Grid.Column="2">
+            <TabControl Grid.Column="2" SelectionChanged="OnMainTabChanged">
                 <TabItem Header="Live Values">
                     <DockPanel>
                     <DockPanel DockPanel.Dock="Top" Margin="4">
@@ -150,6 +150,30 @@
                                   SelectedItem="{Binding Trend.SelectedTag}"
                                   SelectionChanged="OnTrendTagChanged" />
                         <sp:WpfPlot x:Name="TrendPlot" />
+                    </DockPanel>
+                </TabItem>
+
+                <TabItem x:Name="BurstTab" Header="Burst">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="4">
+                            <TextBlock Text="Tag" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <ComboBox Width="260"
+                                      ItemsSource="{Binding Burst.AvailableTags}"
+                                      SelectedItem="{Binding Burst.SelectedTag}" />
+                            <TextBlock Text="Period" VerticalAlignment="Center" Margin="16,0,6,0" />
+                            <ComboBox Width="90"
+                                      ItemsSource="{Binding Burst.Periods}"
+                                      SelectedItem="{Binding Burst.SelectedPeriod}" />
+                            <TextBlock Text="Window" VerticalAlignment="Center" Margin="16,0,6,0" />
+                            <ComboBox Width="70"
+                                      ItemsSource="{Binding Burst.Windows}"
+                                      SelectedItem="{Binding Burst.SelectedWindow}" />
+                        </StackPanel>
+                        <TextBlock DockPanel.Dock="Top" Margin="6,0,6,2" TextWrapping="Wrap"
+                                   Text="{Binding Burst.Statistics}" />
+                        <TextBlock DockPanel.Dock="Bottom" Margin="6,2" Foreground="Gray" TextWrapping="Wrap"
+                                   Text="While this tab is open the tag's channel reads only this tag; its other tags stop updating until you leave the tab." />
+                        <sp:WpfPlot x:Name="BurstPlot" />
                     </DockPanel>
                 </TabItem>
 
