@@ -18,13 +18,15 @@ public static class DeviceIdentifier
     {
         // 1. If 0x11 is answered, the payload identifies the device directly and no
         //    convention is required.
+        string? serverId = null;
+
         try
         {
             byte[] payload = client.ReportServerId(slaveId);
 
             if (payload.Length > 0)
             {
-                return new DeviceIdentification("Report Server ID", DecodeServerId(payload));
+                serverId = DecodeServerId(payload);
             }
         }
         catch (ModbusProtocolException)
@@ -35,12 +37,32 @@ public static class DeviceIdentifier
 
         // 2. Product-profile probes, read through the profile rather than hard-coded
         //    here, so a second ESMOD model needs a profile file and no code change.
-        if (hints is null || hints.IdentificationRegisters.Count == 0)
+        //    Read even when 0x11 answered: a server id names the product, and only
+        //    these registers say which firmware it runs.
+        List<string> parts = ReadProfileRegisters(client, slaveId, hints);
+
+        if (serverId is not null)
         {
-            return null;
+            return new DeviceIdentification(
+                "Report Server ID",
+                parts.Count == 0 ? serverId : $"{serverId}; {string.Join("; ", parts)}");
         }
 
+        // 3. Nothing. Reported as unidentified, with its address and line settings.
+        return parts.Count == 0
+            ? null
+            : new DeviceIdentification(profileId, string.Join("; ", parts));
+    }
+
+    private static List<string> ReadProfileRegisters(
+        ModbusRtuClient client, byte slaveId, DiscoveryHints? hints)
+    {
         List<string> parts = [];
+
+        if (hints is null)
+        {
+            return parts;
+        }
 
         foreach (IdentificationRegister register in hints.IdentificationRegisters)
         {
@@ -67,10 +89,7 @@ public static class DeviceIdentifier
             }
         }
 
-        // 3. Nothing. Reported as unidentified, with its address and line settings.
-        return parts.Count == 0
-            ? null
-            : new DeviceIdentification(profileId, string.Join("; ", parts));
+        return parts;
     }
 
     /// <summary>
@@ -85,7 +104,18 @@ public static class DeviceIdentifier
             return string.Empty;
         }
 
-        int printable = payload.Count(value => value is >= 0x20 and <= 0x7E);
+        // The specification puts a run indicator, 0x00 or 0xFF, behind the server
+        // id. Behind an id that is all text it is said in words, rather than left
+        // as a stray '.' on the end of a product code.
+        if (payload.Length > 1
+            && payload[^1] is 0x00 or 0xFF
+            && payload[..^1].All(IsPrintable))
+        {
+            return Encoding.ASCII.GetString(payload, 0, payload.Length - 1).TrimEnd()
+                + (payload[^1] == 0xFF ? ", run indicator on" : ", run indicator off");
+        }
+
+        int printable = payload.Count(IsPrintable);
 
         if (printable == 0)
         {
@@ -97,11 +127,13 @@ public static class DeviceIdentifier
 
         foreach (byte value in payload)
         {
-            text.Append(value is >= 0x20 and <= 0x7E ? (char)value : '.');
+            text.Append(IsPrintable(value) ? (char)value : '.');
         }
 
         return text.ToString().TrimEnd();
     }
+
+    private static bool IsPrintable(byte value) => value is >= 0x20 and <= 0x7E;
 
     /// <summary>
     /// Two registers read as a dotted pair, which is how firmware versions are
