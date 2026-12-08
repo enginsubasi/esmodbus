@@ -20,6 +20,15 @@ public enum TagRole
     /// would be sent to, and the workspace follows it to the new address.
     /// </summary>
     SlaveAddress,
+
+    /// <summary>
+    /// A command register that returns the device to its factory settings, which
+    /// moves it to the profile's <see cref="DiscoveryHints.FactoryDefaultAddress"/>.
+    /// Refused when another device on the channel already holds that address; the
+    /// read-back is skipped and the workspace follows the device, as for
+    /// <see cref="SlaveAddress"/>.
+    /// </summary>
+    FactoryReset,
 }
 
 /// <summary>A named set of tags polled together at one interval.</summary>

@@ -54,12 +54,15 @@ public class EngineHostWriteTests
         PollGroup = "default",
     };
 
-    private static DeviceProfile Profile() => new()
+    private static DeviceProfile Profile(byte? factoryDefaultAddress = null) => new()
     {
         Id = "p",
         Name = "P",
         PollGroups = [new PollGroupDefinition { Name = "default", IntervalMs = 1000 }],
         Tags = [WritableTag()],
+        Discovery = factoryDefaultAddress is null
+            ? null
+            : new DiscoveryHints { FactoryDefaultAddress = factoryDefaultAddress },
     };
 
     private static Workspace Workspace() => new()
@@ -85,13 +88,14 @@ public class EngineHostWriteTests
         ],
     };
 
-    private static EngineHost CreateHost(out RecordingAuditLog audit)
+    private static EngineHost CreateHost(
+        out RecordingAuditLog audit, byte? factoryDefaultAddress = null)
     {
         audit = new RecordingAuditLog();
 
         return new EngineHost(
             Workspace(),
-            new Dictionary<string, DeviceProfile> { ["p"] = Profile() },
+            new Dictionary<string, DeviceProfile> { ["p"] = Profile(factoryDefaultAddress) },
             new NullHistorian(),
             new FakeClock(DateTimeOffset.UnixEpoch),
             new EngineHostOptions(),
@@ -238,5 +242,33 @@ public class EngineHostWriteTests
         Assert.False(check.Allowed);
         Assert.Contains("1 to 247", check.Reason);
         Assert.Equal(WriteOutcome.Rejected, Assert.Single(audit.Entries).Result);
+    }
+
+    private static TagDefinition ResetTag()
+    {
+        TagDefinition tag = WritableTag();
+        tag.Role = TagRole.FactoryReset;
+        return tag;
+    }
+
+    [Fact]
+    public void CheckWriteRefusesAFactoryResetWithoutAFactoryAddress()
+    {
+        using EngineHost host = CreateHost(out RecordingAuditLog audit);
+
+        WriteCheck check = host.CheckWrite("meter-2", ResetTag(), 0xFAC7);
+
+        Assert.False(check.Allowed);
+        Assert.Contains("factory default address", check.Reason);
+        Assert.Equal(WriteOutcome.Rejected, Assert.Single(audit.Entries).Result);
+    }
+
+    [Fact]
+    public void AFactoryAddressUsedOnlyOnAnotherChannelDoesNotBlockTheReset()
+    {
+        // meter-1 holds address 1 on bus-1; meter-2 is alone on bus-2.
+        using EngineHost host = CreateHost(out _, factoryDefaultAddress: 1);
+
+        Assert.True(host.CheckWrite("meter-2", ResetTag(), 0xFAC7).Allowed);
     }
 }

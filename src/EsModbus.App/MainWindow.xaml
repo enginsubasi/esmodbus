@@ -80,7 +80,14 @@
                             <DataGridTextColumn Header="Device" Binding="{Binding DeviceName}" Width="140"
                                                 IsReadOnly="True" />
                             <DataGridTextColumn Header="Tag" Binding="{Binding TagName}" Width="200"
-                                                IsReadOnly="True" />
+                                                IsReadOnly="True">
+                                <!-- The profile's description on hover; a null Description shows none. -->
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="ToolTip" Value="{Binding Description}" />
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
                             <!-- A template column, not a text column: a RelativeSource binding on a
                                  DataGridColumn cannot resolve, because columns are never in the
                                  visual tree. Phase 1 shipped that bug twice. -->

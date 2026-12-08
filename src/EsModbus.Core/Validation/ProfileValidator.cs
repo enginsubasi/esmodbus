@@ -59,31 +59,43 @@ public static class ProfileValidator
             profile.PollGroups.Select(group => group.Name), StringComparer.OrdinalIgnoreCase);
 
         // One device has one address. Two tags claiming it would leave the
-        // application unable to tell which write moves the device.
-        List<TagDefinition> addressTags =
-            [.. profile.Tags.Where(tag => tag.Role == TagRole.SlaveAddress)];
-
-        if (addressTags.Count > 1)
+        // application unable to tell which write moves the device. The same holds
+        // for the factory reset, the other write that moves it.
+        foreach (TagRole role in new[] { TagRole.SlaveAddress, TagRole.FactoryReset })
         {
-            return "Only one tag can have the SlaveAddress role; " +
-                $"'{addressTags[0].Name}' and '{addressTags[1].Name}' both do.";
+            List<TagDefinition> roleTags = [.. profile.Tags.Where(tag => tag.Role == role)];
+
+            if (roleTags.Count > 1)
+            {
+                return $"Only one tag can have the {role} role; " +
+                    $"'{roleTags[0].Name}' and '{roleTags[1].Name}' both do.";
+            }
         }
 
         foreach (TagDefinition tag in profile.Tags)
         {
-            if (tag.Role == TagRole.SlaveAddress)
+            if (tag.Role is TagRole.SlaveAddress or TagRole.FactoryReset)
             {
                 if (tag.Access == TagAccess.ReadOnly)
                 {
-                    return $"Tag '{tag.Name}' has the SlaveAddress role and must be writable.";
+                    return $"Tag '{tag.Name}' has the {tag.Role} role and must be writable.";
                 }
 
                 if (tag.FunctionCode != FunctionCode.ReadHoldingRegisters
                     || tag.DataType != ModbusDataType.UInt16
                     || tag.BitIndex is not null)
                 {
-                    return $"Tag '{tag.Name}' has the SlaveAddress role and must be a UInt16 holding register.";
+                    return $"Tag '{tag.Name}' has the {tag.Role} role and must be a UInt16 holding register.";
                 }
+            }
+
+            // The reset moves the device to its factory address. Without one in the
+            // profile, nothing could check that address is free or follow the device.
+            if (tag.Role == TagRole.FactoryReset
+                && profile.Discovery?.FactoryDefaultAddress is not (>= 1 and <= 247))
+            {
+                return $"Tag '{tag.Name}' has the FactoryReset role, so the profile needs " +
+                    "a factory default address of 1 to 247.";
             }
 
             if (!groups.Contains(tag.PollGroup))

@@ -71,6 +71,12 @@ public sealed class ChannelWorker : IDisposable
     private DateTimeOffset nextConnectAttempt = DateTimeOffset.MinValue;
     private ChannelState state = ChannelState.Stopped;
 
+    /// <summary>
+    /// Each device's factory default address, from its profile, for the factory
+    /// reset check. Absent or null where the profile gives none.
+    /// </summary>
+    private readonly Dictionary<string, byte?> factoryAddresses = new(StringComparer.OrdinalIgnoreCase);
+
     public ChannelWorker(
         ChannelConfig config,
         IReadOnlyDictionary<string, DeviceProfile> profiles,
@@ -94,6 +100,13 @@ public sealed class ChannelWorker : IDisposable
         interFrameDelay = config.InterFrameDelay();
         responseTimeout = TimeSpan.FromMilliseconds(config.ResponseTimeoutMs);
         scheduler = new PollScheduler(clock, MaxReconnectDelay);
+
+        foreach (DeviceInstance device in config.Devices)
+        {
+            factoryAddresses[device.Id] = profiles.TryGetValue(device.ProfileId, out DeviceProfile? profile)
+                ? profile.Discovery?.FactoryDefaultAddress
+                : null;
+        }
 
         BuildSchedule(profiles);
     }
@@ -620,7 +633,8 @@ public sealed class ChannelWorker : IDisposable
             if (check.Allowed)
             {
                 check = SlaveAddressPolicy.Check(
-                    config.Devices, request.DeviceInstanceId, request.Tag, request.Value);
+                    config.Devices, request.DeviceInstanceId, request.Tag, request.Value,
+                    factoryAddresses.GetValueOrDefault(request.DeviceInstanceId));
             }
 
             if (!check.Allowed)
@@ -690,6 +704,12 @@ public sealed class ChannelWorker : IDisposable
                 // it, so a read-back sent there can only fail. The next poll at the
                 // new address is the confirmation; the cache keeps the last read.
                 reason = SlaveAddressPolicy.MovedReason;
+            }
+            else if (request.Tag.Role == TagRole.FactoryReset)
+            {
+                // The same: the device answered at its old address and line
+                // settings and is leaving both.
+                reason = SlaveAddressPolicy.FactoryResetReason;
             }
             else if (request.Tag.Access == TagAccess.WriteOnly)
             {

@@ -18,6 +18,13 @@ public sealed partial class ObservableTag(
     [NotifyPropertyChangedFor(nameof(IndicatorText))]
     private string displayValue = "—";
 
+    /// <summary>
+    /// The value alone, without an enum label: what the editor is seeded with,
+    /// so starting an edit never hands the parser a label in brackets.
+    /// </summary>
+    [ObservableProperty]
+    private string rawValue = "—";
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanToggle))]
     private TagQuality quality = TagQuality.Bad;
@@ -42,6 +49,10 @@ public sealed partial class ObservableTag(
     public string TagName { get; } = definition.Name;
 
     public string Unit { get; } = definition.Unit;
+
+    /// <summary>The profile's description, shown as the tag name's tooltip; null hides an empty one.</summary>
+    public string? Description { get; } =
+        string.IsNullOrWhiteSpace(definition.Description) ? null : definition.Description;
 
     /// <summary>
     /// Drives the grid's IsReadOnly binding, so a tag that cannot be written
@@ -81,12 +92,56 @@ public sealed partial class ObservableTag(
 
     public void Refresh(TagSample sample)
     {
-        DisplayValue = sample.Text
+        RawValue = sample.Text
             ?? (double.IsNaN(sample.Value)
                 ? "—"
                 : sample.Value.ToString("0.###", CultureInfo.CurrentCulture));
 
+        DisplayValue = sample.Text is null && !double.IsNaN(sample.Value)
+            ? Format(Definition, sample.Value)
+            : RawValue;
+
         Quality = sample.Quality;
         TimestampUtc = sample.TimestampUtc;
+    }
+
+    /// <summary>
+    /// A value as the operator reads it: with its enum label when the profile
+    /// names it, "19200 (1)", and as the bare number otherwise. Bool tags are left
+    /// bare, because their buttons and dots read the number.
+    /// </summary>
+    public static string Format(TagDefinition definition, double value)
+    {
+        string number = value.ToString("0.###", CultureInfo.CurrentCulture);
+
+        return definition.DataType != ModbusDataType.Bool
+            && value == Math.Floor(value)
+            && value is >= int.MinValue and <= int.MaxValue
+            && definition.EnumMap is { Count: > 0 } map
+            && map.TryGetValue((int)value, out string? label)
+                ? $"{label} ({number})"
+                : number;
+    }
+
+    /// <summary>
+    /// The value an operator's typed enum label stands for, so "even" or "reset"
+    /// can be typed as well as the number. Null when the text is no label.
+    /// </summary>
+    public static double? ParseLabel(TagDefinition definition, string typed)
+    {
+        if (definition.EnumMap is not { Count: > 0 } map)
+        {
+            return null;
+        }
+
+        foreach ((int key, string label) in map)
+        {
+            if (string.Equals(label, typed, StringComparison.OrdinalIgnoreCase))
+            {
+                return key;
+            }
+        }
+
+        return null;
     }
 }

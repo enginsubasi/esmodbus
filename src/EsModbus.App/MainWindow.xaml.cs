@@ -74,8 +74,9 @@ public partial class MainWindow : Window
         if (e.Row.Item is ObservableTag editing)
         {
             // Seed the editor with what is on screen, so a stray Enter re-sends the
-            // current value rather than an empty string.
-            editing.EditValue = editing.DisplayValue == "—" ? string.Empty : editing.DisplayValue;
+            // current value rather than an empty string. The raw number, not the
+            // enum label beside it, so the seed always parses.
+            editing.EditValue = editing.RawValue == "—" ? string.Empty : editing.RawValue;
         }
     }
 
