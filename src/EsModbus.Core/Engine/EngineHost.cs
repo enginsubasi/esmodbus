@@ -88,6 +88,10 @@ public sealed class EngineHost : IDisposable
     private readonly Dictionary<string, IReadOnlyList<DeviceInstance>> channelDevicesByDevice =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Each device's factory default address, for the factory reset collision check.</summary>
+    private readonly Dictionary<string, byte?> factoryAddressByDevice =
+        new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Resolved once and shared with every worker, so all audit rows agree.</summary>
     private readonly string user = Environment.UserName;
     private readonly object gate = new();
@@ -136,6 +140,10 @@ public sealed class EngineHost : IDisposable
             {
                 workersByDevice[device.Id] = worker;
                 channelDevicesByDevice[device.Id] = config.Devices;
+                factoryAddressByDevice[device.Id] =
+                    profiles.TryGetValue(device.ProfileId, out DeviceProfile? profile)
+                        ? profile.Discovery?.FactoryDefaultAddress
+                        : null;
             }
         }
     }
@@ -198,7 +206,9 @@ public sealed class EngineHost : IDisposable
         if (check.Allowed && channelDevicesByDevice.TryGetValue(
                 deviceInstanceId, out IReadOnlyList<DeviceInstance>? channelDevices))
         {
-            check = SlaveAddressPolicy.Check(channelDevices, deviceInstanceId, tag, value);
+            check = SlaveAddressPolicy.Check(
+                channelDevices, deviceInstanceId, tag, value,
+                factoryAddressByDevice.GetValueOrDefault(deviceInstanceId));
         }
 
         if (!check.Allowed)

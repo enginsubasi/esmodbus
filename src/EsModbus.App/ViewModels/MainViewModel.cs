@@ -182,8 +182,11 @@ public sealed partial class MainViewModel : ObservableObject
 
         string search = TagSearch?.Trim() ?? string.Empty;
 
+        // The device name too, so "Board 2" narrows the grid as the tree does.
         return deviceMatches
-            && (search.Length == 0 || row.TagName.Contains(search, StringComparison.OrdinalIgnoreCase));
+            && (search.Length == 0
+                || row.TagName.Contains(search, StringComparison.OrdinalIgnoreCase)
+                || row.DeviceName.Contains(search, StringComparison.OrdinalIgnoreCase));
     }
 
     public LogSink Log { get; } = new(2000, new SystemClock());
@@ -490,9 +493,16 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        // An enum label first, so "even" or "reset" can be typed. Otherwise
         // CurrentCulture: the operator typed this, on their own keyboard, and a
         // Turkish decimal comma must parse.
-        if (!double.TryParse(typed, NumberStyles.Float, CultureInfo.CurrentCulture, out double value))
+        double value;
+
+        if (ObservableTag.ParseLabel(row.Definition, typed) is double labelled)
+        {
+            value = labelled;
+        }
+        else if (!double.TryParse(typed, NumberStyles.Float, CultureInfo.CurrentCulture, out value))
         {
             StatusMessage = $"'{typed}' is not a number.";
             return;
@@ -533,13 +543,25 @@ public sealed partial class MainViewModel : ObservableObject
                 $"{value.ToString("0", CultureInfo.InvariantCulture)}. " +
                 "The workspace will be updated to follow it.";
         }
+        else if (row.Definition.Role == TagRole.FactoryReset
+            && FindDevice(row.Key.DeviceInstanceId) is DeviceInstance resetting
+            && FactoryAddress(resetting) is byte factoryAddress)
+        {
+            note = $"{row.DeviceName} returns to its factory settings" +
+                (resetting.SlaveId == factoryAddress
+                    ? $" and stays at address {factoryAddress}."
+                    : $" and moves from address {resetting.SlaveId} to {factoryAddress}; " +
+                      "the workspace will be updated to follow it.") +
+                " Its line settings return to the factory defaults too: if this channel " +
+                "runs other settings, it will stop answering here.";
+        }
 
         var confirm = new ConfirmWriteViewModel(
             row.DeviceName,
             row.TagName,
             row.Unit,
             row.DisplayValue,
-            value.ToString("0.###", CultureInfo.CurrentCulture),
+            ObservableTag.Format(row.Definition, value),
             raw,
             note);
 
@@ -611,11 +633,11 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void FollowAddressWrite(WriteCompletedEventArgs e)
     {
-        bool isAddressTag =
+        bool movesDevice =
             rows.TryGetValue(new TagKey(e.DeviceInstanceId, e.TagName), out ObservableTag? row)
-            && row.Definition.Role == TagRole.SlaveAddress;
+            && row.Definition.Role is TagRole.SlaveAddress or TagRole.FactoryReset;
 
-        if (!isAddressTag || services.CurrentWorkspace is not Workspace workspace)
+        if (!movesDevice || services.CurrentWorkspace is not Workspace workspace)
         {
             return;
         }
@@ -627,10 +649,20 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        if (e.Outcome != WriteOutcome.Written
-            || e.Reason != SlaveAddressPolicy.MovedReason
-            || !byte.TryParse(e.SentValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte target)
-            || !WorkspaceMoves.MoveDevice(workspace, e.DeviceInstanceId, target))
+        // Where the device went: the value sent for an address write, the
+        // profile's factory address for a reset.
+        byte? target = e.Outcome != WriteOutcome.Written
+            ? null
+            : e.Reason == SlaveAddressPolicy.MovedReason
+                && byte.TryParse(e.SentValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte sent)
+                ? sent
+                : e.Reason == SlaveAddressPolicy.FactoryResetReason
+                    && FindDevice(e.DeviceInstanceId) is DeviceInstance reset
+                    ? FactoryAddress(reset)
+                    : null;
+
+        if (target is not byte address
+            || !WorkspaceMoves.MoveDevice(workspace, e.DeviceInstanceId, address))
         {
             return;
         }
@@ -638,8 +670,8 @@ public sealed partial class MainViewModel : ObservableObject
         services.Workspaces.Save(workspace);
         ReloadCurrentWorkspace();
 
-        pendingMove = (e.DeviceInstanceId, row!.DeviceName, target);
-        StatusMessage = $"{row.DeviceName} moved to address {target}; waiting for it to answer…";
+        pendingMove = (e.DeviceInstanceId, row!.DeviceName, address);
+        StatusMessage = $"{row.DeviceName} moved to address {address}; waiting for it to answer…";
 
         moveTimer?.Stop();
         moveTimer = new DispatcherTimer { Interval = MoveAnswerWait };
@@ -656,6 +688,12 @@ public sealed partial class MainViewModel : ObservableObject
         };
         moveTimer.Start();
     }
+
+    /// <summary>Where a factory reset sends the device: its profile's factory default address.</summary>
+    private byte? FactoryAddress(DeviceInstance device) =>
+        services.CurrentProfiles.TryGetValue(device.ProfileId, out DeviceProfile? profile)
+            ? profile.Discovery?.FactoryDefaultAddress
+            : null;
 
     private DeviceInstance? FindDevice(string deviceInstanceId) =>
         services.CurrentWorkspace?.Channels

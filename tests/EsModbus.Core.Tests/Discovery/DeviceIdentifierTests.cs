@@ -161,4 +161,40 @@ public class DeviceIdentifierTests
         Assert.Equal([9600, 19200], restored.Discovery!.BaudRates);
         Assert.Equal((byte)1, restored.Discovery.FactoryDefaultAddress);
     }
+
+    [Fact]
+    public void ProfileRegistersAreAddedToAnAnsweredReportServerId()
+    {
+        // A server id names the product; only the registers say which firmware it runs.
+        var transport = new FakeSerialTransport();
+        transport.EnqueueResponse(ModbusCrc.Append([0x01, 0x11, 0x06, 0x45, 0x53, 0x4D, 0x4F, 0x44, 0xFF]));
+        transport.EnqueueResponse(ModbusCrc.Append([0x01, 0x04, 0x04, 0x00, 0x00, 0x00, 0x02]));
+
+        var hints = new DiscoveryHints
+        {
+            IdentificationRegisters =
+            [
+                new IdentificationRegister
+                {
+                    Label = "Firmware",
+                    FunctionCode = FunctionCode.ReadInputRegisters,
+                    Address = 0x0020,
+                    RegisterCount = 2,
+                },
+            ],
+        };
+
+        DeviceIdentification? identification =
+            DeviceIdentifier.Identify(Client(transport), 1, "esmodR0001", hints);
+
+        Assert.NotNull(identification);
+        Assert.Equal("Report Server ID", identification.Source);
+        Assert.Equal("ESMOD, run indicator on; Firmware=0.2", identification.Detail);
+    }
+
+    [Theory]
+    [InlineData(new byte[] { 0x45, 0x53, 0x4D, 0x4F, 0x44, 0xFF }, "ESMOD, run indicator on")]
+    [InlineData(new byte[] { 0x45, 0x53, 0x4D, 0x4F, 0x44, 0x00 }, "ESMOD, run indicator off")]
+    public void DecodeServerIdSaysTheRunIndicatorInWords(byte[] payload, string expected) =>
+        Assert.Equal(expected, DeviceIdentifier.DecodeServerId(payload));
 }

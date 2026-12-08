@@ -99,6 +99,9 @@ public class ChannelWorkerWriteExecutionTests
         /// <summary>A second device on the same channel, at this address, when set.</summary>
         public byte? NeighbourSlaveId { get; init; }
 
+        /// <summary>The profile's factory default address, when set.</summary>
+        public byte? FactoryDefaultAddress { get; init; }
+
         public FakeSerialTransport Transport => Transports[0];
 
         public AuditEntry LastEntry => Audit.Entries[^1];
@@ -113,6 +116,9 @@ public class ChannelWorkerWriteExecutionTests
                     Name = "P",
                     PollGroups = [new PollGroupDefinition { Name = "default", IntervalMs = 1000 }],
                     Tags = [Tag],
+                    Discovery = FactoryDefaultAddress is null
+                        ? null
+                        : new DiscoveryHints { FactoryDefaultAddress = FactoryDefaultAddress },
                 },
             },
             () =>
@@ -605,5 +611,58 @@ public class ChannelWorkerWriteExecutionTests
         Assert.Empty(harness.Transport.Written);
         Assert.Equal(WriteOutcome.Rejected, harness.LastEntry.Result);
         Assert.Contains("meter-2", harness.LastEntry.Reason);
+    }
+
+    private static TagDefinition ResetTag()
+    {
+        TagDefinition tag = WritableTag();
+        tag.Role = TagRole.FactoryReset;
+        return tag;
+    }
+
+    [Fact]
+    public void AFactoryResetSkipsTheReadBack()
+    {
+        // meter-1 already sits at the factory address, so the reset moves it nowhere new.
+        var harness = new Harness { Tag = ResetTag(), FactoryDefaultAddress = 1 };
+        using ChannelWorker worker = harness.Settled(initialValue: 0);
+        harness.Transport.EnqueueResponse(WriteEcho(0xFAC7));
+
+        worker.EnqueueWrite(Request(harness.Tag, 0xFAC7));
+        worker.RunOnce();
+
+        Assert.Single(harness.Transport.Written);
+        AuditEntry entry = harness.LastEntry;
+        Assert.Equal(WriteOutcome.Written, entry.Result);
+        Assert.Equal(SlaveAddressPolicy.FactoryResetReason, entry.Reason);
+        Assert.Equal("", entry.ReadBackValue);
+    }
+
+    [Fact]
+    public void TheWorkerRefusesAFactoryResetOntoAnOccupiedAddress()
+    {
+        var harness = new Harness { Tag = ResetTag(), FactoryDefaultAddress = 4, NeighbourSlaveId = 4 };
+        using ChannelWorker worker = harness.Settled(initialValue: 0);
+
+        worker.EnqueueWrite(Request(harness.Tag, 0xFAC7));
+        worker.RunOnce();
+
+        Assert.Empty(harness.Transport.Written);
+        Assert.Equal(WriteOutcome.Rejected, harness.LastEntry.Result);
+        Assert.Contains("meter-2", harness.LastEntry.Reason);
+    }
+
+    [Fact]
+    public void TheWorkerRefusesAFactoryResetWhenTheProfileGivesNoFactoryAddress()
+    {
+        var harness = new Harness { Tag = ResetTag() };
+        using ChannelWorker worker = harness.Settled(initialValue: 0);
+
+        worker.EnqueueWrite(Request(harness.Tag, 0xFAC7));
+        worker.RunOnce();
+
+        Assert.Empty(harness.Transport.Written);
+        Assert.Equal(WriteOutcome.Rejected, harness.LastEntry.Result);
+        Assert.Contains("factory default address", harness.LastEntry.Reason);
     }
 }

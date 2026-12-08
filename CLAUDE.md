@@ -123,6 +123,21 @@ on the channel; the worker skips the read-back, which would go to the address
 the device just left; the App moves the device in the workspace, saves, reloads
 and reports whether it answers at the new address within five seconds.
 
+A tag with `Role: FactoryReset` is the other write that moves a device: a
+command register whose write returns the device to its factory settings, and
+so to the profile's `Discovery.FactoryDefaultAddress`. The profile validator
+refuses the role without that address. The same policy, on both sides, refuses
+the write when another device on the channel already holds the factory address
+— resetting the second of two bench boards would otherwise put both at address
+1 — and the worker and the App treat an acknowledged reset exactly like an
+address write, with `SlaveAddressPolicy.FactoryResetReason` as the marker. The
+factory line settings are not followed: the confirmation dialog says the device
+stops answering if the channel runs other settings.
+
+An `EnumMap` is shown, not only enforced: the Value cell reads `19200 (1)`, the
+editor is seeded with the bare number, and a typed label (`even`, `reset`) is
+accepted as the value it names.
+
 `RunOnce` drains a write queue before `PollScheduler.TakeDue()`, capped at
 `MaxWritesPerTick` (4), so an operator holding a key down cannot stop the bus
 reading anything. Writes are still one-at-a-time on the worker's own thread.
@@ -208,10 +223,11 @@ Four rules that look like details and are not:
 does. A test that starts real workers would otherwise spend each channel's idle
 second in real time.
 
-Identification of an ESMOD device is still weak: `0x11` is implemented in the
-ESMOD shared core but not yet enabled in esmodR0001, and no register reports a
-model id. Track that against the esmod repository rather than working around it
-here.
+Identification of an ESMOD device: esmodR0001 answers `0x11` with its product
+code and a run indicator, which `DecodeServerId` renders as
+`ESMOD-R-MR-0001-DI8DO8AI4, run indicator on`. The profile's identification
+registers are read as well, even when `0x11` answers, because only they say
+which firmware the device runs.
 
 ### Poll group merging
 
